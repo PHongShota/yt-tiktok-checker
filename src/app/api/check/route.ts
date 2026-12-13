@@ -3,6 +3,7 @@ import { getCachedCheck, saveCheckResult } from "@/lib/db";
 import { getRuntimeConfig } from "@/lib/env";
 import {
   analyzeYouTubeVideo,
+  deepVerifyTopTikTokMatches,
   searchTikTokWithGeminiGrounding,
   verifyTikTokMatches,
 } from "@/lib/gemini";
@@ -247,12 +248,34 @@ export async function POST(req: Request) {
             });
           }
 
-          const verified = await verifyTikTokMatches(
+          let verified = await verifyTikTokMatches(
             config.geminiApiKey,
             youtube,
             analysis.summaryVi,
             candidates
           );
+
+          // Bước 4: Tự động soi sâu Transcript / Audio của Top 5 clip TikTok nghi ngờ nhất
+          const videoMatchesCount = verified.matches.filter((m) =>
+            m.url.includes("/video/")
+          ).length;
+          if (videoMatchesCount > 0) {
+            const topCount = Math.min(5, videoMatchesCount);
+            send({
+              type: "item_progress",
+              index: i,
+              videoId,
+              step: "deep_verify",
+              message: `Bước 4/4: Đang soi sâu Transcript & Audio của Top ${topCount} clip TikTok nghi ngờ nhất...`,
+            });
+            verified = await deepVerifyTopTikTokMatches(
+              config.geminiApiKey,
+              youtube,
+              analysis.summaryVi,
+              verified.matches,
+              5
+            );
+          }
 
           // Lưu SQLite
           send({

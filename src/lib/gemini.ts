@@ -1,6 +1,10 @@
+import fs from "node:fs";
 import { GoogleGenAI, Type } from "@google/genai";
 import { extractTikTokHandleFromUrl, normalizeTikTokUrl } from "./serper";
+import { cleanupTikTokTempDir, extractTikTokContent } from "./tiktok";
 import type {
+  DeepVerifyResult,
+  DeepVerifyVerdict,
   GeminiAnalysisResult,
   KeywordLayers,
   MatchConfidence,
@@ -551,6 +555,309 @@ ${JSON.stringify(candidatesPayload, null, 2)}
 
   return {
     matches: kept,
+    overallStatus,
+    statusReason,
+  };
+}
+
+async function deepVerifySingleMatch(
+  ai: GoogleGenAI,
+  youtube: YouTubeMetadata,
+  summaryVi: string,
+  match: VerifiedTikTokMatch
+): Promise<DeepVerifyResult> {
+  // Chỉ soi sâu link clip /video/ cụ thể
+  if (!match.url.includes("/video/")) {
+    return {
+      verdict: "FAILED",
+      method: "failed",
+      score: match.matchScore,
+      explanation: "Link không phải video TikTok đơn lẻ (profile hoặc bài ảnh), bỏ qua soi transcript.",
+    };
+  }
+
+  const extracted = await extractTikTokContent(match.url);
+  if (extracted.method === "failed" || extracted.method === "none") {
+    return {
+      verdict: "FAILED",
+      method: "failed",
+      score: match.matchScore,
+      explanation: extracted.error || "Không thể đọc phụ đề hoặc audio của clip TikTok này.",
+    };
+  }
+
+  const ytScript = (youtube.fullTranscript || youtube.summaryExcerpt || youtube.description || "").slice(
+    0,
+    12000
+  );
+
+  const sharedInstructions = `Bạn là chuyên gia pháp y nội dung (Content Forensics) đối chiếu 1-1 giữa video YouTube gốc và 1 clip TikTok.
+Hãy xác định chính xác xem clip TikTok này có phải là REUP / CẮT PART từ video YouTube gốc hay không!
+
+[VIDEO YOUTUBE GỐC]
+- Tiêu đề: ${youtube.title}
+- Kênh: ${youtube.channel}
+- Ngày đăng YouTube: ${youtube.uploadDate ?? "Không rõ"}
+- Tóm tắt: ${summaryVi}
+- Transcript đầy đủ của YouTube gốc:
+"""
+${ytScript || "(Video YouTube không có transcript — đối chiếu theo tiêu đề & tóm tắt)"}
+"""
+
+[THÔNG TIN CLIP TIKTOK ĐANG SOI]
+- Tài khoản: ${match.authorNickName ? `${match.authorNickName} (${match.authorHandle ?? ""})` : match.authorHandle ?? "Không rõ"}
+- Ngày đăng TikTok: ${match.createTimeISO?.slice(0, 10) ?? "Không rõ"}
+- Caption TikTok: ${extracted.caption || match.title}
+
+[PHÂN LOẠI BẮT BUỘC — verdict]
+- "EXACT_REUP" (score 90-100): Giọng nói / lời thoại (hoặc chữ trên khung hình) của TikTok trùng trực tiếp với một phân đoạn (Part 1, Part 2, Part 3...) trong video YouTube gốc, kể cả đã cắt ghép/tua nhẹ.
+- "SCRIPT_COPY" (score 70-89): Người làm TikTok tự thu giọng lại (hoặc dịch sang ngôn ngữ khác) nhưng sao chép sát kịch bản, ví dụ, lập luận chi tiết từ video YouTube gốc.
+- "SAME_TOPIC_ONLY" (score 40-69): Cùng chủ đề/nhân vật chung chung nhưng góc nhìn, lời thoại và nội dung hoàn toàn tự làm riêng (hoặc là clip cũ đăng trước YouTube).
+- "UNRELATED" (score 0-35): Nội dung thực tế trong clip TikTok hoàn toàn khác video YouTube gốc.
+
+Trả về JSON gồm:
+- verdict: "EXACT_REUP" | "SCRIPT_COPY" | "SAME_TOPIC_ONLY" | "UNRELATED"
+- score: số nguyên 0-100
+- matchedQuote: trích dẫn 1 câu thoại/đoạn trùng khớp tiêu biểu (tối đa 160 ký tự) nếu có, nếu không trùng thì để chuỗi rỗng ""
+- tikTokExcerpt: tóm tắt/trích 1 câu nội dung chính nghe/đọc được trong clip TikTok (tối đa 160 ký tự)
+- explanation: 1-2 câu tiếng Việt kết luận cực kỳ rõ ràng.`;
+
+  const responseSchema = {
+    type: Type.OBJECT,
+    properties: {
+      verdict: {
+        type: Type.STRING,
+        enum: ["EXACT_REUP", "SCRIPT_COPY", "SAME_TOPIC_ONLY", "UNRELATED"],
+      },
+      score: { type: Type.INTEGER },
+      matchedQuote: { type: Type.STRING },
+      tikTokExcerpt: { type: Type.STRING },
+      explanation: { type: Type.STRING },
+    },
+    required: ["verdict", "score", "matchedQuote", "tikTokExcerpt", "explanation"],
+  };
+
+  try {
+    if (extracted.method === "subtitle") {
+      const prompt = `${sharedInstructions}
+
+[PHỤ ĐỀ (TRANSCRIPT) TRÍCH TỪ CLIP TIKTOK]
+"""
+${extracted.transcript.slice(0, 5000)}
+"""`;
+
+      const res = await callWithModelFallback((model) =>
+        ai.models.generateContent({
+          model,
+          contents: prompt,
+          config: {
+            temperature: 0.1,
+            responseMimeType: "application/json",
+            responseSchema,
+          },
+        })
+      );
+
+      const data = JSON.parse((res.text ?? "").trim()) as {
+        verdict: DeepVerifyVerdict;
+        score: number;
+        matchedQuote?: string;
+        tikTokExcerpt?: string;
+        explanation: string;
+      };
+
+      return {
+        verdict: data.verdict,
+        method: "subtitle",
+        score: Math.max(0, Math.min(100, Math.round(data.score))),
+        matchedQuote: data.matchedQuote?.trim() || null,
+        tikTokExcerpt: data.tikTokExcerpt?.trim() || extracted.transcript.slice(0, 140),
+        explanation: data.explanation?.trim() || "Đã đối chiếu phụ đề TikTok với transcript YouTube.",
+      };
+    }
+
+    // Fallback Multimodal: gửi file audio/video nhẹ (<= 8MB) cho Gemini nghe & đọc chữ trực tiếp
+    try {
+      const fileBuf = fs.readFileSync(extracted.mediaPath);
+      const base64Data = fileBuf.toString("base64");
+
+      const prompt = `${sharedInstructions}
+
+Hãy NGHE kỹ lời thoại (và đọc chữ in trên khung hình nếu là video) trong file media TikTok đính kèm rồi đối chiếu trực tiếp với Transcript YouTube gốc ở trên!`;
+
+      const res = await callWithModelFallback((model) =>
+        ai.models.generateContent({
+          model,
+          contents: [
+            {
+              inlineData: {
+                mimeType: extracted.mimeType,
+                data: base64Data,
+              },
+            },
+            prompt,
+          ],
+          config: {
+            temperature: 0.1,
+            responseMimeType: "application/json",
+            responseSchema,
+          },
+        })
+      );
+
+      const data = JSON.parse((res.text ?? "").trim()) as {
+        verdict: DeepVerifyVerdict;
+        score: number;
+        matchedQuote?: string;
+        tikTokExcerpt?: string;
+        explanation: string;
+      };
+
+      return {
+        verdict: data.verdict,
+        method: "audio_gemini",
+        score: Math.max(0, Math.min(100, Math.round(data.score))),
+        matchedQuote: data.matchedQuote?.trim() || null,
+        tikTokExcerpt: data.tikTokExcerpt?.trim() || null,
+        explanation: data.explanation?.trim() || "Gemini đã nghe trực tiếp âm thanh clip TikTok và đối chiếu.",
+      };
+    } finally {
+      cleanupTikTokTempDir(extracted.tempDir);
+    }
+  } catch (err) {
+    if (extracted.method === "audio_gemini") {
+      cleanupTikTokTempDir(extracted.tempDir);
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      verdict: "FAILED",
+      method: "failed",
+      score: match.matchScore,
+      explanation: `Lỗi đối chiếu sâu: ${msg.slice(0, 120)}`,
+    };
+  }
+}
+
+/**
+ * Tự động soi sâu Transcript / Audio cho Top N (mặc định 5) clip TikTok nghi ngờ nhất.
+ * Chạy song song tối đa 3 clip cùng lúc để nhanh và an toàn cho gói RAM 512MB.
+ */
+export async function deepVerifyTopTikTokMatches(
+  apiKey: string,
+  youtube: YouTubeMetadata,
+  summaryVi: string,
+  matches: VerifiedTikTokMatch[],
+  topN = 5
+): Promise<{
+  matches: VerifiedTikTokMatch[];
+  overallStatus: OverallStatus;
+  statusReason: string;
+}> {
+  if (matches.length === 0) {
+    const hasOfficialInDesc = Boolean(youtube.officialTikTokHandle || youtube.officialTikTokUrl);
+    return {
+      matches,
+      overallStatus: hasOfficialInDesc ? "OFFICIAL_TIKTOK" : "NOT_FOUND",
+      statusReason: hasOfficialInDesc
+        ? `Phát hiện tài khoản TikTok chính chủ (${youtube.officialTikTokHandle ?? youtube.officialTikTokUrl}) trong mô tả YouTube.`
+        : "Chưa tìm thấy clip TikTok nào trùng khớp.",
+    };
+  }
+
+  const ai = createClient(apiKey);
+  const updated = matches.map((m) => ({ ...m }));
+
+  // Chọn tối đa topN clip /video/ đứng đầu danh sách để soi sâu
+  const targetIndices: number[] = [];
+  for (let i = 0; i < updated.length && targetIndices.length < topN; i++) {
+    if (updated[i].url.includes("/video/")) {
+      targetIndices.push(i);
+    }
+  }
+
+  // Worker pool concurrency = 3
+  const CONCURRENCY = 3;
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(CONCURRENCY, targetIndices.length) }, async () => {
+    while (cursor < targetIndices.length) {
+      const idx = targetIndices[cursor++];
+      const item = updated[idx];
+      const dv = await deepVerifySingleMatch(ai, youtube, summaryVi, item);
+      item.deepVerify = dv;
+
+      if (dv.verdict === "EXACT_REUP") {
+        item.matchScore = Math.max(92, dv.score);
+        item.confidence = "HIGH";
+        if (!item.isOfficialAccount) item.isLikelyDirectReup = true;
+      } else if (dv.verdict === "SCRIPT_COPY") {
+        item.matchScore = Math.max(76, dv.score);
+        item.confidence = "HIGH";
+        if (!item.isOfficialAccount) item.isLikelyDirectReup = true;
+      } else if (dv.verdict === "SAME_TOPIC_ONLY") {
+        item.matchScore = Math.min(65, Math.max(42, dv.score));
+        item.confidence = "MEDIUM";
+        item.isLikelyDirectReup = false;
+      } else if (dv.verdict === "UNRELATED") {
+        item.matchScore = Math.min(30, dv.score);
+        item.confidence = "LOW";
+        item.isLikelyDirectReup = false;
+      }
+    }
+  });
+
+  await Promise.all(workers);
+
+  // Sắp xếp lại: Chính chủ -> EXACT_REUP -> SCRIPT_COPY -> isLikelyDirectReup -> còn lại -> UNRELATED xuống cuối
+  const rankVerdict = (m: VerifiedTikTokMatch): number => {
+    if (m.isOfficialAccount) return 6;
+    if (m.deepVerify?.verdict === "EXACT_REUP") return 5;
+    if (m.deepVerify?.verdict === "SCRIPT_COPY") return 4;
+    if (m.isLikelyDirectReup) return 3;
+    if (m.deepVerify?.verdict === "UNRELATED") return 0;
+    return 2;
+  };
+
+  updated.sort((a, b) => {
+    const pa = rankVerdict(a);
+    const pb = rankVerdict(b);
+    if (pa !== pb) return pb - pa;
+    return b.matchScore - a.matchScore;
+  });
+
+  // Tính lại trạng thái tổng dựa trên kết quả soi sâu thực tế
+  const hasOfficialMatch = updated.some(
+    (m) => m.isOfficialAccount && m.deepVerify?.verdict !== "UNRELATED"
+  );
+  const hasOfficialInDesc = Boolean(youtube.officialTikTokHandle || youtube.officialTikTokUrl);
+  const exactReups = updated.filter((m) => m.deepVerify?.verdict === "EXACT_REUP").length;
+  const scriptCopies = updated.filter((m) => m.deepVerify?.verdict === "SCRIPT_COPY").length;
+  const nonUnrelated = updated.filter((m) => m.deepVerify?.verdict !== "UNRELATED");
+
+  let overallStatus: OverallStatus;
+  let statusReason: string;
+
+  if (hasOfficialMatch) {
+    overallStatus = "OFFICIAL_TIKTOK";
+    statusReason = `Kênh chính chủ đã có TikTok và đã soi sâu Top ${targetIndices.length} clip (khớp cao nhất ${updated[0].matchScore}%).`;
+  } else if (exactReups > 0 || scriptCopies > 0) {
+    overallStatus = "SUSPECTED_REUP";
+    const parts: string[] = [];
+    if (exactReups > 0) parts.push(`${exactReups} clip REUP NGUYÊN BẢN / CẮT PART`);
+    if (scriptCopies > 0) parts.push(`${scriptCopies} clip XÀO LẠI KỊCH BẢN`);
+    statusReason = `ĐÃ XÁC MINH TRANSCRIPT/AUDIO (Top ${targetIndices.length}): Phát hiện ${parts.join(" và ")} — mức khớp cao nhất ${updated[0].matchScore}%!`;
+  } else if (nonUnrelated.length > 0) {
+    overallStatus = "SUSPECTED_REUP";
+    statusReason = `Đã soi sâu Transcript/Audio Top ${targetIndices.length} clip: chưa thấy cắt nguyên giọng, nhưng có ${nonUnrelated.length} clip liên quan cùng chủ đề (cao nhất ${nonUnrelated[0].matchScore}%).`;
+  } else if (hasOfficialInDesc) {
+    overallStatus = "OFFICIAL_TIKTOK";
+    statusReason = `Phát hiện TikTok chính chủ (${youtube.officialTikTokHandle ?? youtube.officialTikTokUrl}) trong mô tả; Top ${targetIndices.length} clip đã soi sâu đều khác nội dung.`;
+  } else {
+    overallStatus = "NOT_FOUND";
+    statusReason = `Đã soi sâu Transcript/Audio Top ${targetIndices.length} clip nghi ngờ nhất — tất cả đều KHÁC nội dung với video YouTube gốc!`;
+  }
+
+  return {
+    matches: updated,
     overallStatus,
     statusReason,
   };

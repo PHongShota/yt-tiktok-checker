@@ -1,6 +1,18 @@
 "use client";
 
-import { AlertTriangle, BadgeCheck, Calendar, ExternalLink, Eye, Flame, Heart, SearchX } from "lucide-react";
+import {
+  AlertTriangle,
+  AudioLines,
+  BadgeCheck,
+  Calendar,
+  Captions,
+  ExternalLink,
+  Eye,
+  Flame,
+  Heart,
+  Quote,
+  SearchX,
+} from "lucide-react";
 import type { VerifiedTikTokMatch } from "@/lib/types";
 
 function formatShortViews(views?: number): string | null {
@@ -126,6 +138,62 @@ export function TikTokMatchesList({ matches, rawCandidateCount }: TikTokMatchesL
                   </a>
 
                   <p className="mt-1 text-xs text-zinc-400">{match.reason}</p>
+
+                  {/* Kết quả Soi sâu Transcript / Audio (Top 5) */}
+                  {match.deepVerify && (
+                    <div
+                      className={`mt-2.5 rounded-lg border px-3 py-2 text-xs ${
+                        match.deepVerify.verdict === "EXACT_REUP"
+                          ? "border-rose-500/60 bg-rose-950/50 text-rose-100"
+                          : match.deepVerify.verdict === "SCRIPT_COPY"
+                            ? "border-amber-500/50 bg-amber-950/40 text-amber-100"
+                            : match.deepVerify.verdict === "SAME_TOPIC_ONLY"
+                              ? "border-sky-500/35 bg-sky-950/30 text-sky-100"
+                              : "border-zinc-800 bg-zinc-950/70 text-zinc-400"
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-bold">
+                          {match.deepVerify.verdict === "EXACT_REUP"
+                            ? "🎯 XÁC NHẬN: REUP NGUYÊN BẢN / CẮT PART"
+                            : match.deepVerify.verdict === "SCRIPT_COPY"
+                              ? "📝 XÁC NHẬN: XÀO LẠI KỊCH BẢN"
+                              : match.deepVerify.verdict === "SAME_TOPIC_ONLY"
+                                ? "💬 ĐÃ SOI: CHỈ CÙNG CHỦ ĐỀ (Tự làm khác nội dung)"
+                                : match.deepVerify.verdict === "UNRELATED"
+                                  ? "✕ ĐÃ SOI: KHÁC NỘI DUNG"
+                                  : "⚠️ Không đọc được phụ đề/audio"}
+                        </span>
+
+                        {match.deepVerify.method !== "failed" && (
+                          <span className="inline-flex items-center gap-1 rounded bg-black/30 px-1.5 py-0.5 text-[10px] text-zinc-300">
+                            {match.deepVerify.method === "subtitle" ? (
+                              <>
+                                <Captions className="h-3 w-3 text-emerald-400" />
+                                Phụ đề TikTok
+                              </>
+                            ) : (
+                              <>
+                                <AudioLines className="h-3 w-3 text-pink-400" />
+                                Gemini nghe Audio
+                              </>
+                            )}
+                          </span>
+                        )}
+                      </div>
+
+                      <p className="mt-1 text-[11px] leading-relaxed opacity-90">
+                        {match.deepVerify.explanation}
+                      </p>
+
+                      {match.deepVerify.matchedQuote && (
+                        <div className="mt-1.5 flex items-start gap-1.5 rounded bg-black/30 px-2 py-1 text-[11px] italic text-zinc-200">
+                          <Quote className="mt-0.5 h-3 w-3 shrink-0 text-emerald-400" />
+                          <span>&ldquo;{match.deepVerify.matchedQuote}&rdquo;</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 {/* Match Score & Open Link */}

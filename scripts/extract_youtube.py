@@ -196,9 +196,9 @@ def fetch_transcript_via_ytdlp_info(info: Dict[str, Any]) -> Tuple[List[Dict[str
     return [], None, "none"
 
 
-def build_transcript_slices(segments: List[Dict[str, Any]]) -> Tuple[str, str, str]:
+def build_transcript_slices(segments: List[Dict[str, Any]]) -> Tuple[str, str, str, str]:
     if not segments:
-        return "", "", ""
+        return "", "", "", ""
 
     def join_dedup(items: List[Dict[str, Any]], max_chars: int) -> str:
         out: List[str] = []
@@ -224,18 +224,18 @@ def build_transcript_slices(segments: List[Dict[str, Any]]) -> Tuple[str, str, s
     hook_15s = join_dedup(hook_segs, 450)
     intro_60s = join_dedup(intro_segs, 1400)
 
-    # Tạo trích đoạn đại diện (đầu + giữa + cuối) tối đa ~2,400 ký tự để tiết kiệm token AI
-    full_text = join_dedup(segments, 12000)
-    if len(full_text) <= 2400:
-        summary_excerpt = full_text
+    # Giữ toàn bộ transcript (tối đa 14,000 ký tự) để đối chiếu chính xác cả Part 1, Part 2, Part 3...
+    full_transcript = join_dedup(segments, 14000)
+    if len(full_transcript) <= 2400:
+        summary_excerpt = full_transcript
     else:
-        head = full_text[:1100].strip()
-        mid_start = max(1100, len(full_text) // 2 - 350)
-        mid = full_text[mid_start : mid_start + 700].strip()
-        tail = full_text[-600:].strip()
+        head = full_transcript[:1100].strip()
+        mid_start = max(1100, len(full_transcript) // 2 - 350)
+        mid = full_transcript[mid_start : mid_start + 700].strip()
+        tail = full_transcript[-600:].strip()
         summary_excerpt = f"{head}\n[...]\n{mid}\n[...]\n{tail}"
 
-    return hook_15s, intro_60s, summary_excerpt
+    return hook_15s, intro_60s, summary_excerpt, full_transcript
 
 
 def compute_age_hours(upload_date_str: Optional[str], timestamp: Optional[int]) -> Tuple[Optional[str], Optional[float], bool]:
@@ -412,7 +412,7 @@ def main() -> int:
     if not segments:
         segments, lang, source_type = fetch_transcript_via_ytdlp_info(info)
 
-    hook_15s, intro_60s, summary_excerpt = build_transcript_slices(segments)
+    hook_15s, intro_60s, summary_excerpt, full_transcript = build_transcript_slices(segments)
 
     thumbnails = info.get("thumbnails") or []
     best_thumb = info.get("thumbnail")
@@ -449,6 +449,7 @@ def main() -> int:
         "hook15s": hook_15s,
         "intro60s": intro_60s,
         "summaryExcerpt": summary_excerpt,
+        "fullTranscript": full_transcript,
     }
 
     print(json.dumps(result, ensure_ascii=False))

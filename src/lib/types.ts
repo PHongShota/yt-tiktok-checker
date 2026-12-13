@@ -9,6 +9,22 @@ export type SearchMode = "apify" | "apify_serper" | "serper" | "gemini_grounding
 
 export type MatchConfidence = "HIGH" | "MEDIUM" | "LOW";
 
+export type DeepVerifyVerdict =
+  | "EXACT_REUP"
+  | "SCRIPT_COPY"
+  | "SAME_TOPIC_ONLY"
+  | "UNRELATED"
+  | "FAILED";
+
+export interface DeepVerifyResult {
+  verdict: DeepVerifyVerdict;
+  method: "subtitle" | "audio_gemini" | "failed";
+  score: number;
+  matchedQuote?: string | null;
+  tikTokExcerpt?: string | null;
+  explanation: string;
+}
+
 export interface YouTubeMetadata {
   videoId: string;
   url: string;
@@ -32,6 +48,7 @@ export interface YouTubeMetadata {
   hook15s: string;
   intro60s: string;
   summaryExcerpt: string;
+  fullTranscript?: string;
 }
 
 export interface KeywordItem {
@@ -89,6 +106,7 @@ export interface VerifiedTikTokMatch {
   isOfficialAccount: boolean;
   isLikelyDirectReup?: boolean;
   isPostedAfterYouTube?: boolean;
+  deepVerify?: DeepVerifyResult;
   matchedLayer: 1 | 2 | 3 | 4;
   playCount?: number;
   diggCount?: number;
@@ -159,7 +177,7 @@ export type StreamEvent =
       type: "item_progress";
       index: number;
       videoId: string;
-      step: "cache" | "youtube" | "gemini_analyze" | "search" | "gemini_verify" | "saving";
+      step: "cache" | "youtube" | "gemini_analyze" | "search" | "gemini_verify" | "deep_verify" | "saving";
       message: string;
     }
   | {
