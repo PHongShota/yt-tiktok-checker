@@ -1,0 +1,175 @@
+import fs from "node:fs";
+import path from "node:path";
+import type { AppSettingsInput, AppSettingsPublic, SearchMode } from "./types";
+
+const ENV_LOCAL_PATH = path.join(process.cwd(), ".env.local");
+
+const MANAGED_KEYS = [
+  "GEMINI_API_KEY",
+  "APIFY_API_TOKEN",
+  "SERPER_API_KEY",
+  "SEARCH_MODE",
+  "EARLY_EXIT",
+  "USE_CACHE",
+] as const;
+
+const VALID_SEARCH_MODES: SearchMode[] = [
+  "apify",
+  "apify_serper",
+  "serper",
+  "gemini_grounding",
+];
+
+function parseEnvFile(content: string): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const eqIdx = line.indexOf("=");
+    if (eqIdx <= 0) continue;
+    const key = line.slice(0, eqIdx).trim();
+    let value = line.slice(eqIdx + 1).trim();
+    if (
+      (value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'"))
+    ) {
+      value = value.slice(1, -1);
+    }
+    result[key] = value;
+  }
+  return result;
+}
+
+function readEnvLocalMap(): Record<string, string> {
+  try {
+    if (!fs.existsSync(ENV_LOCAL_PATH)) return {};
+    const content = fs.readFileSync(ENV_LOCAL_PATH, "utf-8");
+    return parseEnvFile(content);
+  } catch {
+    return {};
+  }
+}
+
+export function getRuntimeConfig(): {
+  geminiApiKey: string;
+  apifyApiToken: string;
+  serperApiKey: string;
+  searchMode: SearchMode;
+  earlyExit: boolean;
+  useCache: boolean;
+} {
+  const fileEnv = readEnvLocalMap();
+
+  const geminiApiKey = (fileEnv.GEMINI_API_KEY ?? process.env.GEMINI_API_KEY ?? "").trim();
+  const apifyApiToken = (fileEnv.APIFY_API_TOKEN ?? process.env.APIFY_API_TOKEN ?? "").trim();
+  const serperApiKey = (fileEnv.SERPER_API_KEY ?? process.env.SERPER_API_KEY ?? "").trim();
+
+  const rawSearchMode = (fileEnv.SEARCH_MODE ?? process.env.SEARCH_MODE ?? "apify").trim();
+  const searchMode: SearchMode = VALID_SEARCH_MODES.includes(rawSearchMode as SearchMode)
+    ? (rawSearchMode as SearchMode)
+    : "serper";
+
+  const rawEarlyExit = (fileEnv.EARLY_EXIT ?? process.env.EARLY_EXIT ?? "false").trim().toLowerCase();
+  const earlyExit = rawEarlyExit === "true";
+
+  const rawUseCache = (fileEnv.USE_CACHE ?? process.env.USE_CACHE ?? "true").trim().toLowerCase();
+  const useCache = rawUseCache !== "false";
+
+  return {
+    geminiApiKey,
+    apifyApiToken,
+    serperApiKey,
+    searchMode,
+    earlyExit,
+    useCache,
+  };
+}
+
+export function maskSecret(secret: string): string {
+  if (!secret) return "";
+  if (secret.length <= 8) return "••••••••";
+  return `${secret.slice(0, 4)}••••${secret.slice(-4)}`;
+}
+
+export function getPublicSettings(): AppSettingsPublic {
+  const cfg = getRuntimeConfig();
+  return {
+    hasGeminiKey: Boolean(cfg.geminiApiKey),
+    geminiKeyMasked: maskSecret(cfg.geminiApiKey),
+    hasSerperKey: Boolean(cfg.serperApiKey),
+    serperKeyMasked: maskSecret(cfg.serperApiKey),
+    hasApifyToken: Boolean(cfg.apifyApiToken),
+    apifyTokenMasked: maskSecret(cfg.apifyApiToken),
+    searchMode: cfg.searchMode,
+    earlyExit: cfg.earlyExit,
+    useCache: cfg.useCache,
+  };
+}
+
+function formatEnvValue(val: string): string {
+  if (/[\s#"']/.test(val)) {
+    return `"${val.replace(/"/g, '\\"')}"`;
+  }
+  return val;
+}
+
+export function saveSettingsToEnvLocal(input: AppSettingsInput): AppSettingsPublic {
+  const existing = readEnvLocalMap();
+  const next: Record<string, string> = { ...existing };
+
+  if (typeof input.geminiApiKey === "string" && input.geminiApiKey.trim().length > 0) {
+    next.GEMINI_API_KEY = input.geminiApiKey.trim();
+  }
+
+  if (input.clearApifyToken) {
+    next.APIFY_API_TOKEN = "";
+  } else if (typeof input.apifyApiToken === "string" && input.apifyApiToken.trim().length > 0) {
+    next.APIFY_API_TOKEN = input.apifyApiToken.trim();
+  }
+
+  if (input.clearSerperKey) {
+    next.SERPER_API_KEY = "";
+  } else if (typeof input.serperApiKey === "string" && input.serperApiKey.trim().length > 0) {
+    next.SERPER_API_KEY = input.serperApiKey.trim();
+  }
+
+  if (input.searchMode && VALID_SEARCH_MODES.includes(input.searchMode)) {
+    next.SEARCH_MODE = input.searchMode;
+  }
+
+  if (typeof input.earlyExit === "boolean") {
+    next.EARLY_EXIT = input.earlyExit ? "true" : "false";
+  }
+
+  if (typeof input.useCache === "boolean") {
+    next.USE_CACHE = input.useCache ? "true" : "false";
+  }
+
+  const lines: string[] = [
+    "# Auto-managed by YT-TikTok Reup Checker Settings UI",
+  ];
+
+  for (const key of MANAGED_KEYS) {
+    if (key in next) {
+      lines.push(`${key}=${formatEnvValue(next[key])}`);
+    }
+  }
+
+  for (const [key, val] of Object.entries(next)) {
+    if (!(MANAGED_KEYS as readonly string[]).includes(key)) {
+      lines.push(`${key}=${formatEnvValue(val)}`);
+    }
+  }
+
+  const tmpPath = `${ENV_LOCAL_PATH}.tmp`;
+  fs.writeFileSync(tmpPath, lines.join("\n") + "\n", "utf-8");
+  fs.renameSync(tmpPath, ENV_LOCAL_PATH);
+
+  for (const key of MANAGED_KEYS) {
+    if (key in next) {
+      process.env[key] = next[key];
+    }
+  }
+
+  return getPublicSettings();
+}

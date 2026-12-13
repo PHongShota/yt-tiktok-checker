@@ -1,0 +1,11 @@
+node_modules
+.next
+.git
+.env
+.env*.local
+data/
+*.db
+*.db-*
+__pycache__/
+*.pyc
+start-app.bat

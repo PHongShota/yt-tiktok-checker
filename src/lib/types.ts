@@ -1,0 +1,181 @@
+export type TrafficLightLevel = "RED" | "YELLOW" | "GREEN";
+
+export type OverallStatus =
+  | "NOT_FOUND"         // CHƯA THẤY TRÙNG
+  | "SUSPECTED_REUP"    // NGHI NGỜ ĐÃ CÓ NGƯỜI LÀM
+  | "OFFICIAL_TIKTOK";  // CHÍNH CHỦ CÓ TIKTOK
+
+export type SearchMode = "apify" | "apify_serper" | "serper" | "gemini_grounding";
+
+export type MatchConfidence = "HIGH" | "MEDIUM" | "LOW";
+
+export interface YouTubeMetadata {
+  videoId: string;
+  url: string;
+  title: string;
+  channel: string;
+  channelUrl: string | null;
+  uploadDate: string | null;
+  hoursSinceUpload: number | null;
+  isNewerThan48h: boolean;
+  viewCount: number;
+  duration: number;
+  thumbnail: string;
+  description: string;
+  tags: string[];
+  chapters: string[];
+  officialTikTokHandle: string | null;
+  officialTikTokUrl: string | null;
+  hasTranscript: boolean;
+  transcriptLanguage: string | null;
+  transcriptSource: "manual" | "auto" | "yt-dlp" | "none";
+  hook15s: string;
+  intro60s: string;
+  summaryExcerpt: string;
+}
+
+export interface KeywordItem {
+  layer: 1 | 2 | 3 | 4;
+  layerName: string;
+  keyword: string;
+  note?: string;
+}
+
+export interface KeywordLayers {
+  layer1: string[]; // Tiêu đề gốc + tên kênh + handle TikTok chính chủ
+  layer2: string[]; // 2-3 tiêu đề biến tấu / giật tít lách
+  layer3: string[]; // Từ khóa lõi + part 1 / part 2
+  layer4: string[]; // Câu Hook mở đầu 15 giây đầu
+}
+
+export interface TrafficLightResult {
+  level: TrafficLightLevel;
+  label: string;
+  reasons: string[];
+  warningNote: string | null;
+}
+
+export interface GeminiAnalysisResult {
+  summaryVi: string;
+  keywords: KeywordLayers;
+  trafficLight: TrafficLightResult;
+}
+
+export interface RawTikTokCandidate {
+  url: string;
+  title: string;
+  snippet: string;
+  authorHandle: string | null;
+  authorNickName?: string | null;
+  matchedLayer: 1 | 2 | 3 | 4;
+  queryUsed: string;
+  playCount?: number;
+  diggCount?: number;
+  createTimeISO?: string;
+  isPostedAfterYouTube?: boolean;
+  isRecentReupTrack?: boolean;
+  source?: "apify" | "serper" | "gemini_grounding";
+}
+
+export interface VerifiedTikTokMatch {
+  url: string;
+  title: string;
+  snippet: string;
+  authorHandle: string | null;
+  authorNickName?: string | null;
+  matchScore: number; // 0-100
+  confidence: MatchConfidence;
+  reason: string;
+  isOfficialAccount: boolean;
+  isLikelyDirectReup?: boolean;
+  isPostedAfterYouTube?: boolean;
+  matchedLayer: 1 | 2 | 3 | 4;
+  playCount?: number;
+  diggCount?: number;
+  createTimeISO?: string;
+  source?: "apify" | "serper" | "gemini_grounding";
+}
+
+export interface CheckResult {
+  videoId: string;
+  url: string;
+  checkedAt: string;
+  fromCache?: boolean;
+  searchModeUsed: SearchMode;
+  queriesExecuted: number;
+  earlyExited: boolean;
+  youtube: YouTubeMetadata;
+  summaryVi: string;
+  keywords: KeywordLayers;
+  trafficLight: TrafficLightResult;
+  overallStatus: OverallStatus;
+  statusReason: string;
+  matches: VerifiedTikTokMatch[];
+  rawCandidateCount: number;
+}
+
+export interface HistorySummaryItem {
+  videoId: string;
+  url: string;
+  title: string;
+  channel: string;
+  thumbnail: string;
+  overallStatus: OverallStatus;
+  trafficLight: TrafficLightLevel;
+  matchCount: number;
+  checkedAt: string;
+}
+
+export interface AppSettingsPublic {
+  hasGeminiKey: boolean;
+  geminiKeyMasked: string;
+  hasSerperKey: boolean;
+  serperKeyMasked: string;
+  hasApifyToken: boolean;
+  apifyTokenMasked: string;
+  searchMode: SearchMode;
+  earlyExit: boolean;
+  useCache: boolean;
+}
+
+export interface AppSettingsInput {
+  geminiApiKey?: string;
+  serperApiKey?: string;
+  clearSerperKey?: boolean;
+  apifyApiToken?: string;
+  clearApifyToken?: boolean;
+  searchMode?: SearchMode;
+  earlyExit?: boolean;
+  useCache?: boolean;
+}
+
+export type StreamEvent =
+  | {
+      type: "batch_start";
+      total: number;
+      items: { index: number; input: string; videoId: string | null }[];
+    }
+  | {
+      type: "item_progress";
+      index: number;
+      videoId: string;
+      step: "cache" | "youtube" | "gemini_analyze" | "search" | "gemini_verify" | "saving";
+      message: string;
+    }
+  | {
+      type: "item_complete";
+      index: number;
+      result: CheckResult;
+    }
+  | {
+      type: "item_error";
+      index: number;
+      input: string;
+      videoId: string | null;
+      error: string;
+    }
+  | {
+      type: "batch_done";
+      succeeded: number;
+      failed: number;
+    };

@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: yt-tiktok-checker
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: APP_PASSWORD
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: APIFY_API_TOKEN
+        sync: false
+      - key: SERPER_API_KEY
+        sync: false
+      - key: SEARCH_MODE
+        value: apify
+      - key: USE_CACHE
+        value: "true"
+      - key: EARLY_EXIT
+        value: "false"
