@@ -99,7 +99,7 @@ export async function extractYouTubeData(videoIdOrUrl: string): Promise<YouTubeM
 
   try {
     const { stdout } = await execFileAsync(pythonBin, [scriptPath, canonicalUrl], {
-      timeout: 45_000,
+      timeout: 60_000,
       maxBuffer: 4 * 1024 * 1024,
       env: {
         ...process.env,
@@ -108,7 +108,12 @@ export async function extractYouTubeData(videoIdOrUrl: string): Promise<YouTubeM
       },
     });
 
-    const parsed = JSON.parse(stdout.trim()) as YouTubeMetadata & { error?: string };
+    const lines = stdout
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const jsonLine = [...lines].reverse().find((l) => l.startsWith("{")) ?? stdout.trim();
+    const parsed = JSON.parse(jsonLine) as YouTubeMetadata & { error?: string };
     if (parsed.error) {
       throw new Error(parsed.error);
     }
