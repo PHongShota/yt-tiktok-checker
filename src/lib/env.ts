@@ -8,6 +8,7 @@ const MANAGED_KEYS = [
   "GEMINI_API_KEY",
   "APIFY_API_TOKEN",
   "SERPER_API_KEY",
+  "YOUTUBE_API_KEY",
   "SEARCH_MODE",
   "EARLY_EXIT",
   "USE_CACHE",
@@ -54,6 +55,7 @@ export function getRuntimeConfig(): {
   geminiApiKey: string;
   apifyApiToken: string;
   serperApiKey: string;
+  youtubeApiKey: string;
   searchMode: SearchMode;
   earlyExit: boolean;
   useCache: boolean;
@@ -63,6 +65,7 @@ export function getRuntimeConfig(): {
   const geminiApiKey = (fileEnv.GEMINI_API_KEY ?? process.env.GEMINI_API_KEY ?? "").trim();
   const apifyApiToken = (fileEnv.APIFY_API_TOKEN ?? process.env.APIFY_API_TOKEN ?? "").trim();
   const serperApiKey = (fileEnv.SERPER_API_KEY ?? process.env.SERPER_API_KEY ?? "").trim();
+  const youtubeApiKey = (fileEnv.YOUTUBE_API_KEY ?? process.env.YOUTUBE_API_KEY ?? "").trim();
 
   const rawSearchMode = (fileEnv.SEARCH_MODE ?? process.env.SEARCH_MODE ?? "apify").trim();
   const searchMode: SearchMode = VALID_SEARCH_MODES.includes(rawSearchMode as SearchMode)
@@ -79,6 +82,7 @@ export function getRuntimeConfig(): {
     geminiApiKey,
     apifyApiToken,
     serperApiKey,
+    youtubeApiKey,
     searchMode,
     earlyExit,
     useCache,
@@ -100,6 +104,8 @@ export function getPublicSettings(): AppSettingsPublic {
     serperKeyMasked: maskSecret(cfg.serperApiKey),
     hasApifyToken: Boolean(cfg.apifyApiToken),
     apifyTokenMasked: maskSecret(cfg.apifyApiToken),
+    hasYoutubeApiKey: Boolean(cfg.youtubeApiKey),
+    youtubeApiKeyMasked: maskSecret(cfg.youtubeApiKey),
     searchMode: cfg.searchMode,
     earlyExit: cfg.earlyExit,
     useCache: cfg.useCache,
@@ -131,6 +137,12 @@ export function saveSettingsToEnvLocal(input: AppSettingsInput): AppSettingsPubl
     next.SERPER_API_KEY = "";
   } else if (typeof input.serperApiKey === "string" && input.serperApiKey.trim().length > 0) {
     next.SERPER_API_KEY = input.serperApiKey.trim();
+  }
+
+  if (input.clearYoutubeApiKey) {
+    next.YOUTUBE_API_KEY = "";
+  } else if (typeof input.youtubeApiKey === "string" && input.youtubeApiKey.trim().length > 0) {
+    next.YOUTUBE_API_KEY = input.youtubeApiKey.trim();
   }
 
   if (input.searchMode && VALID_SEARCH_MODES.includes(input.searchMode)) {

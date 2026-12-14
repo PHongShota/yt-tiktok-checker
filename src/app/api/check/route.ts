@@ -33,7 +33,7 @@ function mergeCandidates(
       byUrl.set(item.url, item);
     }
   }
-  return Array.from(byUrl.values()).slice(0, 20);
+  return Array.from(byUrl.values()).slice(0, 30);
 }
 
 export async function POST(req: Request) {
@@ -255,25 +255,25 @@ export async function POST(req: Request) {
             candidates
           );
 
-          // Bước 4: Tự động soi sâu Transcript / Audio của Top 5 clip TikTok nghi ngờ nhất
+          // Bước 4: Tự động soi sâu Transcript / Audio / Cover OCR của Top 6 clip TikTok nghi ngờ nhất
           const videoMatchesCount = verified.matches.filter((m) =>
             m.url.includes("/video/")
           ).length;
           if (videoMatchesCount > 0) {
-            const topCount = Math.min(5, videoMatchesCount);
+            const topCount = Math.min(6, videoMatchesCount);
             send({
               type: "item_progress",
               index: i,
               videoId,
               step: "deep_verify",
-              message: `Bước 4/4: Đang soi sâu Transcript & Audio của Top ${topCount} clip TikTok nghi ngờ nhất...`,
+              message: `Bước 4/4: Đang soi sâu Transcript, Audio & chữ trên video của Top ${topCount} clip TikTok nghi ngờ nhất...`,
             });
             verified = await deepVerifyTopTikTokMatches(
               config.geminiApiKey,
               youtube,
               analysis.summaryVi,
               verified.matches,
-              5
+              6
             );
           }
 

@@ -129,8 +129,8 @@ Hãy phân tích video YouTube sau và trả về JSON đúng schema:
      + Từ khóa 1: Tiêu đề gốc đã lược bỏ dấu câu thừa (?, !, :, ngoặc).
      + Từ khóa 2: Biến thể đảo trật tự từ tự nhiên của tiêu đề (VD: "why was X..." -> "why X was...") hoặc tên kênh + 3-4 từ lõi.
      + Nếu có handle TikTok chính chủ thì thêm 1 từ khóa kèm @handle.
-   - layer2 (3 từ khóa): 3 cụm từ khóa ngắn gọn (4-7 từ) đồng nghĩa / giật tít mà dân reup TikTok hay đặt trong caption (CÙNG NGÔN NGỮ video gốc).
-   - layer3 (2-3 từ khóa): Tên thực thể lõi (nhân vật, sự kiện, show) kết hợp "part 1" hoặc "part 2" (VD: "Vegeta Sasuke part 1", "Vegeta forgiven pt 1").
+   - layer2 (3 từ khóa): 3 cụm từ khóa ngắn gọn (4-7 từ) đồng nghĩa / chủ động / giật tít mà dân reup TikTok hoặc YouTube A/B test tiêu đề hay dùng (CÙNG NGÔN NGỮ video gốc). Ví dụ: "why was vegeta forgiven, but sasuke wasn't?" -> ["why fans forgave vegeta but hated sasuke", "vegeta forgiven sasuke hated", "why everyone forgave vegeta not sasuke"].
+   - layer3 (2-3 từ khóa): Từ khóa 1 là cụm thực thể lõi + hành động ngắn gọn (3-5 từ, KHÔNG ép cứng chữ "part 1" để bắt được cả Part 2/3 hoặc clip không ghi Part ở caption, VD: "vegeta forgiven sasuke"); từ khóa 2-3 kết hợp "part 1" / "part 2" (VD: "vegeta sasuke part 1", "vegeta sasuke part 2").
    - layer4 (1-2 từ khóa): Cụm Hook mở đầu đắt giá (5-9 từ ngắn gọn) trích từ 15 giây đầu. Nếu không có transcript thì tạo cụm 5-8 từ đặc trưng từ tiêu đề.
 3. trafficLight (Chấm nhãn Đèn Giao Thông rủi ro kiểm duyệt TikTok):
    - RED (ĐÈN ĐỎ): Dính án mạng/giết người, xả súng, tự tử/tự hại, chính trị gây tranh cãi, cận cảnh y tế kinh dị (kim tiêm, vết loét, máu me, phẫu thuật), 18+/khiêu dâm, đánh nhau/bạo lực nặng.
@@ -328,6 +328,24 @@ Hãy liệt kê tất cả các URL tiktok.com liên quan bạn tìm được k�
   };
 }
 
+function isHashtagOnlyOrMinimalCaption(caption: string): boolean {
+  const withoutTags = caption
+    .replace(/#[\p{L}\p{N}_]+/gu, " ")
+    .replace(/@[A-Za-z0-9_.]+/g, " ")
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const words = withoutTags ? withoutTags.split(" ").filter(Boolean) : [];
+  return withoutTags.length < 16 || words.length < 3;
+}
+
+function isOlderThanDays(isoDate: string | undefined, days: number): boolean {
+  if (!isoDate) return false;
+  const ts = Date.parse(isoDate);
+  if (Number.isNaN(ts)) return false;
+  return Date.now() - ts > days * 24 * 60 * 60 * 1000;
+}
+
 export async function verifyTikTokMatches(
   apiKey: string,
   youtube: YouTubeMetadata,
@@ -371,12 +389,14 @@ export async function verifyTikTokMatches(
     createTimeISO: c.createTimeISO ?? null,
     isPostedAfterYouTube: c.isPostedAfterYouTube ?? null,
     isRecentReupTrack: c.isRecentReupTrack ?? false,
+    searchRank: c.searchRank ?? null,
+    isHashtagOnlyCaption: isHashtagOnlyOrMinimalCaption(c.title),
   }));
 
-  const prompt = `Bạn là hệ thống phát hiện REUP / CẮT PART cực kỳ nhạy giữa YouTube và TikTok.
+  const prompt = `Bạn là hệ thống phát hiện REUP / CẮT PART cực kỳ chính xác giữa YouTube và TikTok.
 Hãy so sánh Video YouTube gốc với danh sách ứng viên TikTok để:
-(1) ĐƯA CÁC KÊNH REUP TRỰC TIẾP (cắt Part 1/2/3 hoặc reup nguyên video sau ngày đăng YouTube) LÊN TOP ĐẦU với điểm CAO NHẤT (85-98%).
-(2) Vẫn giữ lại các clip cũ cùng chủ đề để tham khảo (nhưng chấm điểm thấp hơn reup trực tiếp).
+(1) ĐƯA CÁC KÊNH REUP TRỰC TIẾP (cắt Part 1/2/3 hoặc reup nguyên video sau ngày đăng YouTube, hoặc clip mới đứng Top tìm kiếm với caption chỉ toàn hashtag do giấu tiêu đề vào chữ trên video OCR) LÊN TOP ĐẦU với điểm CAO NHẤT (85-98%).
+(2) Giữ lại các clip cũ hoặc clip chỉ bàn chung 1 phần chủ đề ở mức MEDIUM (45-64%, isLikelyDirectReup = false) để tham khảo — TUYỆT ĐỐI KHÔNG gắn nhãn REUP TRỰC TIẾP cho chúng.
 (3) Loại bỏ clip hoàn toàn khác chủ đề (<40%).
 
 [VIDEO YOUTUBE GỐC]
@@ -392,21 +412,24 @@ Hãy so sánh Video YouTube gốc với danh sách ứng viên TikTok để:
 ${JSON.stringify(candidatesPayload, null, 2)}
 
 [QUY TẮC CHẤM ĐIỂM ĐẶC BIỆT CHO KÊNH REUP]
-1. ĐẶC TRỊ KÊNH REUP CẮT PART (isLikelyDirectReup = true, chấm 85–98% HIGH):
+1. ĐẶC TRỊ KÊNH REUP CẮT PART & REUP GIẤU TIÊU ĐỀ TRÊN VIDEO OCR (isLikelyDirectReup = true, chấm 85–98% HIGH):
    - Rất nhiều kênh reup cắt video YouTube dài thành Part 1 / Part 2 / Part 3 trên TikTok:
-     + Đăng SAU ngày đăng YouTube gốc (isPostedAfterYouTube === true) hoặc trong luồng săn reup mới (isRecentReupTrack === true).
-     + Có thể mới đăng ít view / ít tim (chỉ 50–2000 views, 5–20 likes) — ĐỪNG BAO GIỜ coi thường kênh ít view, đó chính là đối thủ mới reup nóng!
-     + Tiêu đề gốc được ghi thẳng lên khung hình video (TikTok tự quét OCR nên mới xuất hiện trong kết quả tìm kiếm cho đúng tiêu đề gốc!), còn caption thường là:
-       * Bản đảo chữ/đồng nghĩa tiêu đề gốc (VD: "Why Do the Chinese Love AI But Americans Don't?"), HOẶC
-       * Một câu tóm tắt 1 ý cụ thể nằm trong nội dung video gốc (VD: "Why ByteDance keeps AI dramas in a separate app..."), HOẶC
-       * Câu nói/hook trích từ video hoặc có chữ Part 1/2/3.
-   - Bất kỳ ứng viên nào có isPostedAfterYouTube === true VÀ khớp đúng chủ đề/chi tiết của video YouTube gốc -> BẮT BUỘC đặt isLikelyDirectReup = true và chấm điểm 85–98% (HIGH)!
-2. CLIP CŨ CÙNG CHỦ ĐỀ (isPostedAfterYouTube === false, đăng TRƯỚC video YouTube gốc):
+     + Đăng SAU ngày đăng YouTube gốc (isPostedAfterYouTube === true) hoặc nằm trong luồng săn reup mới (isRecentReupTrack === true).
+     + Có thể mới đăng ít view / ít tim (chỉ 50–2000 views, 5–50 likes) — ĐỪNG BAO GIỜ coi thường kênh ít view, đó chính là đối thủ mới reup nóng!
+     + ĐẶC BIỆT LƯU Ý CAPTION CHỈ TOÀN HASHTAG (isHashtagOnlyCaption === true, VD: "#anime #dragonball #naruto"):
+       * Dân reup rất hay để caption chỉ toàn hashtag và IN THẲNG tiêu đề gốc ("This Is Why Fans Forgave Vegeta But Hated Sasuke | Part 2") lên khung hình video!
+       * TikTok Search tự quét OCR chữ trên video + giọng nói nên mới đẩy clip caption-toàn-hashtag đó lên Top #1-#6!
+       * Do đó, nếu một ứng viên có isHashtagOnlyCaption === true VÀ nằm trong Top #1-#6 của luồng săn reup mới (isRecentReupTrack === true) hoặc isPostedAfterYouTube === true -> BẮT BUỘC đặt isLikelyDirectReup = true, matchScore 84–90 (HIGH) để đưa vào soi sâu!
+     + Hoặc caption là bản đảo chữ/đồng nghĩa sát toàn bộ luận điểm video gốc, hoặc có chữ Part 1/2/3.
+2. PHÂN BIỆT CHẶT "REUP TRỰC TIẾP" vs "CHỈ CÙNG CHỦ ĐỀ / BÀN RIÊNG 1 NHÂN VẬT":
+   - Nếu video YouTube so sánh/phân tích 2 đối tượng (VD: so sánh Vegeta vs Sasuke về việc được tha thứ), còn clip TikTok CHỈ bàn chung chung về 1 nhân vật đơn lẻ (VD: "Vegeta is the King of Deuteragonists", "Sasuke wasn't able to forgive...", "Sasuke... Your Sins Are Forgiven #jesus") -> KHÔNG PHẢI REUP TRỰC TIẾP! Bắt buộc đặt isLikelyDirectReup = false và chỉ chấm MEDIUM (45–62%)!
+   - Nếu Ngày đăng YouTube là "Không rõ" (isPostedAfterYouTube === null): KHÔNG tự động gán isLikelyDirectReup = true cho clip cũ đăng nhiều tháng trước trừ khi caption khớp cực sát toàn bộ câu tiêu đề gốc!
+3. CLIP CŨ CÙNG CHỦ ĐỀ (isPostedAfterYouTube === false, đăng TRƯỚC video YouTube gốc):
    - Không thể là reup trực tiếp của video YouTube này -> đặt isLikelyDirectReup = false.
-   - Nếu cùng chủ đề/nhân vật/ý tưởng -> giữ lại ở mức MEDIUM (45–65%) và ghi rõ trong reason "(Clip cũ hơn YouTube — cùng chủ đề)" để không bao giờ đứng cao hơn kênh reup trực tiếp!
-3. CLIP KHÁC CHỦ ĐỀ / TRÙNG TỪ NGẪU NHIÊN:
-   - VD: Video YouTube nói về AI ở Trung Quốc, nhưng clip TikTok nói về vụ án/biểu tình/bảo vệ người châu Á chỉ trùng chữ "Chinese" + "American" -> chấm LOW (0–35%) để loại sạch!
-4. Mỗi ứng viên trả về:
+   - Nếu cùng chủ đề/nhân vật/ý tưởng -> giữ lại ở mức MEDIUM (45–64%) và ghi rõ trong reason "(Clip cũ hơn YouTube — cùng chủ đề)".
+4. CLIP KHÁC CHỦ ĐỀ / TRÙNG TỪ NGẪU NHIÊN:
+   - Chấm LOW (0–35%) để loại sạch!
+5. Mỗi ứng viên trả về:
    - index, matchScore (0-100), confidence ("HIGH"|"MEDIUM"|"LOW"), isOfficialAccount (boolean), isLikelyDirectReup (boolean), reason (1 câu ngắn tiếng Việt).`;
 
   const response = await callWithModelFallback((model) =>
@@ -466,24 +489,48 @@ ${JSON.stringify(candidatesPayload, null, 2)}
 
   const officialLower = youtube.officialTikTokHandle?.toLowerCase() ?? null;
   const kept: VerifiedTikTokMatch[] = [];
+  const evaluatedIndices = new Set<number>();
 
   for (const ev of parsed.evaluations ?? []) {
     const src = candidates[ev.index];
     if (!src) continue;
+    evaluatedIndices.add(ev.index);
     let score = Math.max(0, Math.min(100, Math.round(ev.matchScore)));
 
     const isOfficial =
       Boolean(ev.isOfficialAccount) ||
       Boolean(officialLower && src.authorHandle?.toLowerCase() === officialLower);
 
+    const isHashtagSuspect =
+      !isOfficial &&
+      src.isPostedAfterYouTube !== false &&
+      Boolean(src.isRecentReupTrack) &&
+      (src.searchRank ?? 99) <= 5 &&
+      isHashtagOnlyOrMinimalCaption(src.title);
+
     // Đảm bảo nhất quán bằng code:
     // - Clip cũ đăng TRƯỚC YouTube (và không phải chính chủ) không được vượt quá 65% để nhường top cho reup trực tiếp
-    // - Clip được đánh dấu reup trực tiếp sau YouTube luôn >= 85%
-    const isLikelyDirectReup =
-      Boolean(ev.isLikelyDirectReup) && src.isPostedAfterYouTube !== false && !isOfficial;
+    // - Nếu không rõ ngày đăng YouTube (isPostedAfterYouTube === undefined) mà clip TikTok cũ > 90 ngày & không từ luồng recent -> không gán REUP TRỰC TIẾP ảo
+    // - Clip caption toàn hashtag nằm Top #1-#5 luồng Săn Reup Mới -> bắt buộc giữ lại để soi sâu OCR/Audio!
+    let isLikelyDirectReup =
+      (Boolean(ev.isLikelyDirectReup) || isHashtagSuspect) &&
+      src.isPostedAfterYouTube !== false &&
+      !isOfficial;
 
-    if (isLikelyDirectReup && score < 85) {
-      score = 88;
+    if (
+      src.isPostedAfterYouTube === undefined &&
+      !src.isRecentReupTrack &&
+      isOlderThanDays(src.createTimeISO, 90) &&
+      score < 92
+    ) {
+      isLikelyDirectReup = false;
+      score = Math.min(score, 64);
+    }
+
+    if (isHashtagSuspect) {
+      score = Math.max(score, 85);
+    } else if (isLikelyDirectReup && score < 85) {
+      score = 86;
     } else if (src.isPostedAfterYouTube === false && !isOfficial && score > 65) {
       score = 65;
     }
@@ -502,10 +549,17 @@ ${JSON.stringify(candidatesPayload, null, 2)}
       authorNickName: src.authorNickName ?? null,
       matchScore: score,
       confidence,
-      reason: ev.reason?.trim() || "Có dấu hiệu trùng nội dung.",
+      reason:
+        isHashtagSuspect && score <= 85
+          ? `${ev.reason?.trim() || "Caption chỉ có hashtag"} (Nghi reup in tiêu đề trên video OCR — Top #${src.searchRank} TikTok)`
+          : ev.reason?.trim() || "Có dấu hiệu trùng nội dung.",
       isOfficialAccount: isOfficial,
       isLikelyDirectReup,
       isPostedAfterYouTube: src.isPostedAfterYouTube,
+      isRecentReupTrack: src.isRecentReupTrack,
+      searchRank: src.searchRank,
+      coverUrl: src.coverUrl ?? null,
+      subtitleUrl: src.subtitleUrl ?? null,
       matchedLayer: src.matchedLayer,
       playCount: src.playCount,
       diggCount: src.diggCount,
@@ -514,12 +568,48 @@ ${JSON.stringify(candidatesPayload, null, 2)}
     });
   }
 
-  // Luôn đưa Chính chủ & Reup trực tiếp lên đầu tiên, sau đó mới tới điểm số
+  // Lưới an toàn: nếu Gemini bỏ sót không chấm điểm 1 clip Top #1-#3 trong luồng Săn Reup Mới có caption toàn hashtag -> vẫn giữ lại để soi sâu!
+  for (let idx = 0; idx < candidates.length; idx++) {
+    if (evaluatedIndices.has(idx)) continue;
+    const src = candidates[idx];
+    if (
+      src.isRecentReupTrack &&
+      src.isPostedAfterYouTube !== false &&
+      (src.searchRank ?? 99) <= 3 &&
+      isHashtagOnlyOrMinimalCaption(src.title)
+    ) {
+      kept.push({
+        url: src.url,
+        title: src.title,
+        snippet: src.snippet,
+        authorHandle: src.authorHandle,
+        authorNickName: src.authorNickName ?? null,
+        matchScore: 85,
+        confidence: "HIGH",
+        reason: `Top #${src.searchRank} luồng Săn Reup Mới với caption chỉ toàn hashtag — nghi giấu tiêu đề trên khung hình video (OCR).`,
+        isOfficialAccount: false,
+        isLikelyDirectReup: true,
+        isPostedAfterYouTube: src.isPostedAfterYouTube,
+        isRecentReupTrack: src.isRecentReupTrack,
+        searchRank: src.searchRank,
+        coverUrl: src.coverUrl ?? null,
+        subtitleUrl: src.subtitleUrl ?? null,
+        matchedLayer: src.matchedLayer,
+        playCount: src.playCount,
+        diggCount: src.diggCount,
+        createTimeISO: src.createTimeISO,
+        source: src.source,
+      });
+    }
+  }
+
+  // Luôn đưa Chính chủ & Reup trực tiếp lên đầu tiên (ưu tiên luồng mới + rank cao), sau đó mới tới điểm số
   kept.sort((a, b) => {
-    const aPrio = a.isOfficialAccount ? 3 : a.isLikelyDirectReup ? 2 : 1;
-    const bPrio = b.isOfficialAccount ? 3 : b.isLikelyDirectReup ? 2 : 1;
+    const aPrio = a.isOfficialAccount ? 4 : a.isLikelyDirectReup && a.isRecentReupTrack ? 3 : a.isLikelyDirectReup ? 2 : 1;
+    const bPrio = b.isOfficialAccount ? 4 : b.isLikelyDirectReup && b.isRecentReupTrack ? 3 : b.isLikelyDirectReup ? 2 : 1;
     if (aPrio !== bPrio) return bPrio - aPrio;
-    return b.matchScore - a.matchScore;
+    if (b.matchScore !== a.matchScore) return b.matchScore - a.matchScore;
+    return (a.searchRank ?? 99) - (b.searchRank ?? 99);
   });
 
   const hasOfficialMatch = kept.some((m) => m.isOfficialAccount);
@@ -560,6 +650,90 @@ ${JSON.stringify(candidatesPayload, null, 2)}
   };
 }
 
+function parseVttText(vtt: string): string {
+  const lines = vtt.split(/\r?\n/);
+  const out: string[] = [];
+  let prev = "";
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line) continue;
+    if (
+      line.startsWith("WEBVTT") ||
+      line.startsWith("NOTE") ||
+      line.startsWith("Kind:") ||
+      line.startsWith("Language:")
+    ) {
+      continue;
+    }
+    if (line.includes("-->") || /^\d+$/.test(line)) continue;
+    const clean = line
+      .replace(/<[^>]+>/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (clean && clean !== prev) {
+      out.push(clean);
+      prev = clean;
+    }
+  }
+  return out.join(" ").trim();
+}
+
+async function fetchApifySubtitleText(subtitleUrl?: string | null): Promise<string | null> {
+  if (!subtitleUrl) return null;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8_000);
+    try {
+      const res = await fetch(subtitleUrl, {
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        },
+        signal: controller.signal,
+      });
+      if (!res.ok) return null;
+      const raw = await res.text();
+      const parsed = parseVttText(raw);
+      return parsed.length >= 20 ? parsed.slice(0, 6000) : null;
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    return null;
+  }
+}
+
+async function fetchCoverImageInlineData(
+  coverUrl?: string | null
+): Promise<{ mimeType: string; data: string } | null> {
+  if (!coverUrl) return null;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8_000);
+    try {
+      const res = await fetch(coverUrl, {
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+          Referer: "https://www.tiktok.com/",
+        },
+        signal: controller.signal,
+      });
+      if (!res.ok) return null;
+      const contentType = (res.headers.get("content-type") || "image/jpeg").split(";")[0].trim();
+      if (!contentType.startsWith("image/")) return null;
+      const ab = await res.arrayBuffer();
+      if (ab.byteLength === 0 || ab.byteLength > 2 * 1024 * 1024) return null;
+      return {
+        mimeType: contentType,
+        data: Buffer.from(ab).toString("base64"),
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    return null;
+  }
+}
+
 async function deepVerifySingleMatch(
   ai: GoogleGenAI,
   youtube: YouTubeMetadata,
@@ -576,13 +750,30 @@ async function deepVerifySingleMatch(
     };
   }
 
-  const extracted = await extractTikTokContent(match.url);
-  if (extracted.method === "failed" || extracted.method === "none") {
+  // Ưu tiên 0: Tận dụng link phụ đề Apify + ảnh bìa coverUrl (nhanh ~0.3s, không phụ thuộc yt-dlp bị chặn trên Render!)
+  const [apifySubtitle, coverInline] = await Promise.all([
+    fetchApifySubtitleText(match.subtitleUrl),
+    fetchCoverImageInlineData(match.coverUrl),
+  ]);
+
+  let extracted: Awaited<ReturnType<typeof extractTikTokContent>> | null = null;
+  if (!apifySubtitle) {
+    extracted = await extractTikTokContent(match.url);
+  }
+
+  const effectiveSubtitle =
+    apifySubtitle || (extracted?.method === "subtitle" ? extracted.transcript : null);
+
+  // Nếu không có phụ đề lẫn file media nhưng CÓ ảnh bìa coverUrl -> vẫn soi chữ in trên ảnh bìa (OCR) qua Gemini Vision!
+  const hasMediaFile = extracted?.method === "audio_gemini";
+  if (!effectiveSubtitle && !hasMediaFile && !coverInline) {
     return {
       verdict: "FAILED",
       method: "failed",
       score: match.matchScore,
-      explanation: extracted.error || "Không thể đọc phụ đề hoặc audio của clip TikTok này.",
+      explanation:
+        (extracted && "error" in extracted ? extracted.error : null) ||
+        "Không thể đọc phụ đề, audio hoặc ảnh bìa của clip TikTok này.",
     };
   }
 
@@ -601,24 +792,24 @@ Hãy xác định chính xác xem clip TikTok này có phải là REUP / CẮT P
 - Tóm tắt: ${summaryVi}
 - Transcript đầy đủ của YouTube gốc:
 """
-${ytScript || "(Video YouTube không có transcript — đối chiếu theo tiêu đề & tóm tắt)"}
+${ytScript || "(Video YouTube không có transcript — đối chiếu theo tiêu đề, tóm tắt, chữ in trên khung hình video và cấu trúc lập luận)"}
 """
 
 [THÔNG TIN CLIP TIKTOK ĐANG SOI]
 - Tài khoản: ${match.authorNickName ? `${match.authorNickName} (${match.authorHandle ?? ""})` : match.authorHandle ?? "Không rõ"}
 - Ngày đăng TikTok: ${match.createTimeISO?.slice(0, 10) ?? "Không rõ"}
-- Caption TikTok: ${extracted.caption || match.title}
+- Caption TikTok: ${(extracted && "caption" in extracted ? extracted.caption : "") || match.title}
 
 [PHÂN LOẠI BẮT BUỘC — verdict]
-- "EXACT_REUP" (score 90-100): Giọng nói / lời thoại (hoặc chữ trên khung hình) của TikTok trùng trực tiếp với một phân đoạn (Part 1, Part 2, Part 3...) trong video YouTube gốc, kể cả đã cắt ghép/tua nhẹ.
+- "EXACT_REUP" (score 90-100): Giọng nói / lời thoại HOẶC chữ tiêu đề in trên khung hình video (kèm chữ Part 1/Part 2/Part 3 hoặc câu mở đầu khớp sát) trùng trực tiếp với video YouTube gốc, kể cả đã cắt ghép/tua nhẹ hoặc YouTube đổi tiêu đề A/B test (VD: YouTube "why was vegeta forgiven, but sasuke wasn't?" còn chữ trên clip TikTok ghi "This Is Why Fans Forgave Vegeta But Hated Sasuke | Part 2").
 - "SCRIPT_COPY" (score 70-89): Người làm TikTok tự thu giọng lại (hoặc dịch sang ngôn ngữ khác) nhưng sao chép sát kịch bản, ví dụ, lập luận chi tiết từ video YouTube gốc.
-- "SAME_TOPIC_ONLY" (score 40-69): Cùng chủ đề/nhân vật chung chung nhưng góc nhìn, lời thoại và nội dung hoàn toàn tự làm riêng (hoặc là clip cũ đăng trước YouTube).
+- "SAME_TOPIC_ONLY" (score 40-69): Cùng chủ đề/nhân vật chung chung (VD chỉ bàn riêng về 1 nhân vật hoặc tự bình luận góc nhìn cá nhân) và không cắt ghép từ video gốc (hoặc là clip cũ đăng trước YouTube).
 - "UNRELATED" (score 0-35): Nội dung thực tế trong clip TikTok hoàn toàn khác video YouTube gốc.
 
 Trả về JSON gồm:
 - verdict: "EXACT_REUP" | "SCRIPT_COPY" | "SAME_TOPIC_ONLY" | "UNRELATED"
 - score: số nguyên 0-100
-- matchedQuote: trích dẫn 1 câu thoại/đoạn trùng khớp tiêu biểu (tối đa 160 ký tự) nếu có, nếu không trùng thì để chuỗi rỗng ""
+- matchedQuote: trích dẫn 1 câu thoại hoặc dòng chữ in trên video trùng khớp tiêu biểu (tối đa 160 ký tự) nếu có, nếu không trùng thì để chuỗi rỗng ""
 - tikTokExcerpt: tóm tắt/trích 1 câu nội dung chính nghe/đọc được trong clip TikTok (tối đa 160 ký tự)
 - explanation: 1-2 câu tiếng Việt kết luận cực kỳ rõ ràng.`;
 
@@ -638,18 +829,22 @@ Trả về JSON gồm:
   };
 
   try {
-    if (extracted.method === "subtitle") {
+    if (effectiveSubtitle) {
       const prompt = `${sharedInstructions}
 
 [PHỤ ĐỀ (TRANSCRIPT) TRÍCH TỪ CLIP TIKTOK]
 """
-${extracted.transcript.slice(0, 5000)}
-"""`;
+${effectiveSubtitle.slice(0, 5000)}
+"""${coverInline ? "\n\n(Đính kèm ảnh bìa thumbnail của clip TikTok — hãy ĐỌC KỸ cả dòng chữ tiêu đề/Part in trên ảnh bìa!)" : ""}`;
+
+      const contents = coverInline
+        ? [{ inlineData: coverInline }, prompt]
+        : prompt;
 
       const res = await callWithModelFallback((model) =>
         ai.models.generateContent({
           model,
-          contents: prompt,
+          contents,
           config: {
             temperature: 0.1,
             responseMimeType: "application/json",
@@ -671,61 +866,104 @@ ${extracted.transcript.slice(0, 5000)}
         method: "subtitle",
         score: Math.max(0, Math.min(100, Math.round(data.score))),
         matchedQuote: data.matchedQuote?.trim() || null,
-        tikTokExcerpt: data.tikTokExcerpt?.trim() || extracted.transcript.slice(0, 140),
-        explanation: data.explanation?.trim() || "Đã đối chiếu phụ đề TikTok với transcript YouTube.",
+        tikTokExcerpt: data.tikTokExcerpt?.trim() || effectiveSubtitle.slice(0, 140),
+        explanation: data.explanation?.trim() || "Đã đối chiếu phụ đề TikTok với nội dung YouTube.",
       };
     }
 
-    // Fallback Multimodal: gửi file audio/video nhẹ (<= 8MB) cho Gemini nghe & đọc chữ trực tiếp
-    try {
-      const fileBuf = fs.readFileSync(extracted.mediaPath);
-      const base64Data = fileBuf.toString("base64");
+    // Fallback Multimodal 1: gửi file video/audio nhẹ (<= 8MB) cho Gemini vừa nghe lời thoại vừa đọc chữ in trên khung hình
+    if (extracted?.method === "audio_gemini") {
+      try {
+        const fileBuf = fs.readFileSync(extracted.mediaPath);
+        const base64Data = fileBuf.toString("base64");
 
-      const prompt = `${sharedInstructions}
+        const prompt = `${sharedInstructions}
 
-Hãy NGHE kỹ lời thoại (và đọc chữ in trên khung hình nếu là video) trong file media TikTok đính kèm rồi đối chiếu trực tiếp với Transcript YouTube gốc ở trên!`;
+Hãy NGHE kỹ lời thoại VÀ ĐỌC KỸ chữ in trên khung hình video trong file media TikTok đính kèm rồi đối chiếu trực tiếp với video YouTube gốc ở trên!`;
 
-      const res = await callWithModelFallback((model) =>
-        ai.models.generateContent({
-          model,
-          contents: [
-            {
-              inlineData: {
-                mimeType: extracted.mimeType,
-                data: base64Data,
+        const res = await callWithModelFallback((model) =>
+          ai.models.generateContent({
+            model,
+            contents: [
+              {
+                inlineData: {
+                  mimeType: extracted.mimeType,
+                  data: base64Data,
+                },
               },
+              prompt,
+            ],
+            config: {
+              temperature: 0.1,
+              responseMimeType: "application/json",
+              responseSchema,
             },
-            prompt,
-          ],
-          config: {
-            temperature: 0.1,
-            responseMimeType: "application/json",
-            responseSchema,
-          },
-        })
-      );
+          })
+        );
 
-      const data = JSON.parse((res.text ?? "").trim()) as {
-        verdict: DeepVerifyVerdict;
-        score: number;
-        matchedQuote?: string;
-        tikTokExcerpt?: string;
-        explanation: string;
-      };
+        const data = JSON.parse((res.text ?? "").trim()) as {
+          verdict: DeepVerifyVerdict;
+          score: number;
+          matchedQuote?: string;
+          tikTokExcerpt?: string;
+          explanation: string;
+        };
 
-      return {
-        verdict: data.verdict,
-        method: "audio_gemini",
-        score: Math.max(0, Math.min(100, Math.round(data.score))),
-        matchedQuote: data.matchedQuote?.trim() || null,
-        tikTokExcerpt: data.tikTokExcerpt?.trim() || null,
-        explanation: data.explanation?.trim() || "Gemini đã nghe trực tiếp âm thanh clip TikTok và đối chiếu.",
-      };
-    } finally {
-      cleanupTikTokTempDir(extracted.tempDir);
+        return {
+          verdict: data.verdict,
+          method: "audio_gemini",
+          score: Math.max(0, Math.min(100, Math.round(data.score))),
+          matchedQuote: data.matchedQuote?.trim() || null,
+          tikTokExcerpt: data.tikTokExcerpt?.trim() || null,
+          explanation:
+            data.explanation?.trim() ||
+            "Gemini đã xem/nghe trực tiếp clip TikTok và đối chiếu với YouTube gốc.",
+        };
+      } finally {
+        cleanupTikTokTempDir(extracted.tempDir);
+      }
     }
+
+    // Fallback Multimodal 2: chỉ có ảnh bìa thumbnail (coverUrl) -> đọc chữ tiêu đề/Part in trên video (OCR)!
+    const prompt = `${sharedInstructions}
+
+Không tải được file âm thanh của clip này, nhưng có ảnh bìa khung hình TikTok đính kèm. Hãy ĐỌC KỸ toàn bộ chữ tiêu đề / Part 1 / Part 2 / phụ đề in trên khung hình để nhận diện xem đây có phải clip reup/cắt part từ video YouTube gốc hay không!`;
+
+    const res = await callWithModelFallback((model) =>
+      ai.models.generateContent({
+        model,
+        contents: [
+          {
+            inlineData: coverInline!,
+          },
+          prompt,
+        ],
+        config: {
+          temperature: 0.1,
+          responseMimeType: "application/json",
+          responseSchema,
+        },
+      })
+    );
+
+    const data = JSON.parse((res.text ?? "").trim()) as {
+      verdict: DeepVerifyVerdict;
+      score: number;
+      matchedQuote?: string;
+      tikTokExcerpt?: string;
+      explanation: string;
+    };
+
+    return {
+      verdict: data.verdict,
+      method: "audio_gemini",
+      score: Math.max(0, Math.min(100, Math.round(data.score))),
+      matchedQuote: data.matchedQuote?.trim() || null,
+      tikTokExcerpt: data.tikTokExcerpt?.trim() || null,
+      explanation: data.explanation?.trim() || "Gemini đã đọc chữ in trên khung hình bìa clip TikTok.",
+    };
   } catch (err) {
-    if (extracted.method === "audio_gemini") {
+    if (extracted?.method === "audio_gemini") {
       cleanupTikTokTempDir(extracted.tempDir);
     }
     const msg = err instanceof Error ? err.message : String(err);
@@ -739,7 +977,7 @@ Hãy NGHE kỹ lời thoại (và đọc chữ in trên khung hình nếu là vi
 }
 
 /**
- * Tự động soi sâu Transcript / Audio cho Top N (mặc định 5) clip TikTok nghi ngờ nhất.
+ * Tự động soi sâu Transcript / Audio / Cover OCR cho Top N (mặc định 6) clip TikTok nghi ngờ nhất.
  * Chạy song song tối đa 3 clip cùng lúc để nhanh và an toàn cho gói RAM 512MB.
  */
 export async function deepVerifyTopTikTokMatches(
@@ -747,7 +985,7 @@ export async function deepVerifyTopTikTokMatches(
   youtube: YouTubeMetadata,
   summaryVi: string,
   matches: VerifiedTikTokMatch[],
-  topN = 5
+  topN = 6
 ): Promise<{
   matches: VerifiedTikTokMatch[];
   overallStatus: OverallStatus;
@@ -767,12 +1005,19 @@ export async function deepVerifyTopTikTokMatches(
   const ai = createClient(apiKey);
   const updated = matches.map((m) => ({ ...m }));
 
-  // Chọn tối đa topN clip /video/ đứng đầu danh sách để soi sâu
+  // Chọn tối đa topN clip /video/ đứng đầu danh sách để soi sâu (tối đa 2 clip / 1 kênh để tránh 1 kênh spam chiếm hết suất soi)
   const targetIndices: number[] = [];
+  const pickedAuthors = new Map<string, number>();
   for (let i = 0; i < updated.length && targetIndices.length < topN; i++) {
-    if (updated[i].url.includes("/video/")) {
-      targetIndices.push(i);
+    const item = updated[i];
+    if (!item.url.includes("/video/")) continue;
+    const authorKey = item.authorHandle?.toLowerCase();
+    if (authorKey && !item.isOfficialAccount) {
+      const cnt = pickedAuthors.get(authorKey) ?? 0;
+      if (cnt >= 2) continue;
+      pickedAuthors.set(authorKey, cnt + 1);
     }
+    targetIndices.push(i);
   }
 
   // Worker pool concurrency = 3
@@ -790,11 +1035,11 @@ export async function deepVerifyTopTikTokMatches(
         item.confidence = "HIGH";
         if (!item.isOfficialAccount) item.isLikelyDirectReup = true;
       } else if (dv.verdict === "SCRIPT_COPY") {
-        item.matchScore = Math.max(76, dv.score);
+        item.matchScore = Math.max(78, dv.score);
         item.confidence = "HIGH";
         if (!item.isOfficialAccount) item.isLikelyDirectReup = true;
       } else if (dv.verdict === "SAME_TOPIC_ONLY") {
-        item.matchScore = Math.min(65, Math.max(42, dv.score));
+        item.matchScore = Math.min(64, Math.max(42, dv.score));
         item.confidence = "MEDIUM";
         item.isLikelyDirectReup = false;
       } else if (dv.verdict === "UNRELATED") {
@@ -807,12 +1052,23 @@ export async function deepVerifyTopTikTokMatches(
 
   await Promise.all(workers);
 
-  // Sắp xếp lại: Chính chủ -> EXACT_REUP -> SCRIPT_COPY -> isLikelyDirectReup -> còn lại -> UNRELATED xuống cuối
+  // Chống lỗi các clip CHƯA soi sâu (đứng sau Top N) vẫn giữ nhãn REUP TRỰC TIẾP 88% nổi đè lên các clip đã soi sâu!
+  // Nếu chưa qua soi sâu mà cũng không chứng minh được là đăng sau YouTube / luồng recent -> hạ về MEDIUM tham khảo.
+  for (const m of updated) {
+    if (!m.deepVerify && m.isLikelyDirectReup && m.isPostedAfterYouTube !== true && !m.isRecentReupTrack) {
+      m.isLikelyDirectReup = false;
+      m.matchScore = Math.min(m.matchScore, 68);
+      m.confidence = "MEDIUM";
+    }
+  }
+
+  // Sắp xếp lại: Chính chủ -> EXACT_REUP -> SCRIPT_COPY -> Nghi reup mới chưa soi -> Đã soi SAME_TOPIC_ONLY -> Còn lại -> UNRELATED xuống cuối
   const rankVerdict = (m: VerifiedTikTokMatch): number => {
-    if (m.isOfficialAccount) return 6;
-    if (m.deepVerify?.verdict === "EXACT_REUP") return 5;
-    if (m.deepVerify?.verdict === "SCRIPT_COPY") return 4;
-    if (m.isLikelyDirectReup) return 3;
+    if (m.isOfficialAccount) return 7;
+    if (m.deepVerify?.verdict === "EXACT_REUP") return 6;
+    if (m.deepVerify?.verdict === "SCRIPT_COPY") return 5;
+    if (m.isLikelyDirectReup && (m.isPostedAfterYouTube === true || m.isRecentReupTrack)) return 4;
+    if (m.deepVerify?.verdict === "SAME_TOPIC_ONLY") return 3;
     if (m.deepVerify?.verdict === "UNRELATED") return 0;
     return 2;
   };

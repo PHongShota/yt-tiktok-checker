@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
+import { getRuntimeConfig } from "./env";
 import type { YouTubeMetadata } from "./types";
 
 const execFileAsync = promisify(execFile);
@@ -94,6 +95,7 @@ export async function extractYouTubeData(videoIdOrUrl: string): Promise<YouTubeM
   const canonicalUrl = `https://www.youtube.com/watch?v=${videoId}`;
   const scriptPath = path.join(process.cwd(), "scripts", "extract_youtube.py");
   const pythonBin = resolvePythonExecutable();
+  const runtimeCfg = getRuntimeConfig();
 
   try {
     const { stdout } = await execFileAsync(pythonBin, [scriptPath, canonicalUrl], {
@@ -101,6 +103,7 @@ export async function extractYouTubeData(videoIdOrUrl: string): Promise<YouTubeM
       maxBuffer: 4 * 1024 * 1024,
       env: {
         ...process.env,
+        ...(runtimeCfg.youtubeApiKey ? { YOUTUBE_API_KEY: runtimeCfg.youtubeApiKey } : {}),
         PYTHONIOENCODING: "utf-8",
       },
     });

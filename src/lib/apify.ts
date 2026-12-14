@@ -3,6 +3,12 @@ import type { KeywordLayers, RawTikTokCandidate, YouTubeMetadata } from "./types
 
 const APIFY_ACTOR_ID = "clockworks~tiktok-scraper";
 
+interface ApifySubtitleLink {
+  language?: string;
+  downloadLink?: string;
+  tiktokLink?: string;
+}
+
 interface ApifyTikTokItem {
   id?: string;
   text?: string;
@@ -15,6 +21,12 @@ interface ApifyTikTokItem {
   createTimeISO?: string;
   createTime?: number;
   searchQuery?: string;
+  covers?: string[];
+  videoMeta?: {
+    coverUrl?: string;
+    originalCoverUrl?: string;
+    subtitleLinks?: ApifySubtitleLink[];
+  };
   authorMeta?: {
     name?: string;
     nickName?: string;
@@ -24,6 +36,14 @@ interface ApifyTikTokItem {
   error?: string;
   errorDescription?: string;
 }
+
+type ApifyVideoSearchDateFilter =
+  | "ALL_TIME"
+  | "PAST_24_HOURS"
+  | "PAST_WEEK"
+  | "PAST_MONTH"
+  | "LAST_3_MONTHS"
+  | "LAST_6_MONTHS";
 
 export interface ApifyQueryEntry {
   layer: 1 | 2 | 3 | 4;
@@ -44,10 +64,10 @@ function cleanTikTokQuery(raw: string): string {
 }
 
 /**
- * Chọn bộ lọc thời gian Apify (searchDatePosted) dựa theo ngày đăng video YouTube gốc:
- * "1"=24h, "2"=7 ngày, "3"=30 ngày, "4"=3 tháng, "5"=6 tháng, "0"=mọi lúc.
+ * Chọn bộ lọc thời gian đúng schema của Apify clockworks/tiktok-scraper (videoSearchDateFilter):
+ * "PAST_24_HOURS" | "PAST_WEEK" | "PAST_MONTH" | "LAST_3_MONTHS" | "LAST_6_MONTHS" | "ALL_TIME"
  */
-function pickDynamicDateFilter(youtube: YouTubeMetadata): string {
+function pickDynamicDateFilter(youtube: YouTubeMetadata): ApifyVideoSearchDateFilter {
   let hours = youtube.hoursSinceUpload;
   if (hours === null && youtube.uploadDate) {
     const ts = Date.parse(`${youtube.uploadDate}T00:00:00Z`);
@@ -55,12 +75,27 @@ function pickDynamicDateFilter(youtube: YouTubeMetadata): string {
       hours = Math.max(0, (Date.now() - ts) / (1000 * 3600));
     }
   }
-  if (hours === null) return "3"; // mặc định 30 ngày nếu không rõ ngày đăng
-  if (hours <= 24 * 7) return "2"; // 7 ngày gần nhất
-  if (hours <= 24 * 30) return "3"; // 30 ngày gần nhất
-  if (hours <= 24 * 90) return "4"; // 3 tháng gần nhất
-  if (hours <= 24 * 180) return "5"; // 6 tháng gần nhất
-  return "0"; // video cũ > 6 tháng
+  if (hours === null) return "PAST_MONTH"; // mặc định 30 ngày nếu không rõ ngày đăng
+  if (hours <= 24 * 7) return "PAST_WEEK"; // 7 ngày gần nhất (an toàn múi giờ cho cả video < 24h)
+  if (hours <= 24 * 30) return "PAST_MONTH"; // 30 ngày gần nhất
+  if (hours <= 24 * 90) return "LAST_3_MONTHS"; // 3 tháng gần nhất
+  if (hours <= 24 * 180) return "LAST_6_MONTHS"; // 6 tháng gần nhất
+  return "ALL_TIME"; // video cũ > 6 tháng
+}
+
+function pickBestSubtitleUrl(links?: ApifySubtitleLink[]): string | null {
+  if (!Array.isArray(links) || links.length === 0) return null;
+  const preferred = ["eng", "en", "vie", "vi"];
+  for (const prefix of preferred) {
+    const found = links.find(
+      (l) =>
+        (l.language ?? "").toLowerCase().startsWith(prefix) &&
+        Boolean(l.downloadLink || l.tiktokLink)
+    );
+    if (found) return found.downloadLink || found.tiktokLink || null;
+  }
+  const anyValid = links.find((l) => Boolean(l.downloadLink || l.tiktokLink));
+  return anyValid?.downloadLink || anyValid?.tiktokLink || null;
 }
 
 function isPostedAfterYouTubeUpload(
@@ -170,6 +205,12 @@ function parseApifyItems(
     const isAfterYt = isPostedAfterYouTubeUpload(createTimeISO, youtubeUploadDate);
     const caption = String(raw.text ?? raw.desc ?? "").replace(/\s+/g, " ").trim();
     const layer = queryToLayer.get(matchedQuery.toLowerCase()) ?? 1;
+    const coverUrl =
+      raw.videoMeta?.coverUrl ||
+      raw.videoMeta?.originalCoverUrl ||
+      (Array.isArray(raw.covers) ? raw.covers[0] : undefined) ||
+      null;
+    const subtitleUrl = pickBestSubtitleUrl(raw.videoMeta?.subtitleLinks);
 
     const displayAuthor =
       nickName && authorHandle && nickName.toLowerCase() !== authorHandle.slice(1).toLowerCase()
@@ -206,6 +247,9 @@ function parseApifyItems(
         createTimeISO,
         isPostedAfterYouTube: isAfterYt,
         isRecentReupTrack: trackLabel === "REUP_RECENT",
+        searchRank: rank,
+        coverUrl,
+        subtitleUrl,
         source: "apify",
       },
       rank,
@@ -233,21 +277,31 @@ export async function searchTikTokWithApify(
     throw new Error("Chưa cấu hình APIFY_API_TOKEN. Hãy mở Cài đặt để dán token Apify.");
   }
 
-  // Luôn ưu tiên NGUYÊN VĂN tiêu đề YouTube gốc (chỉ bỏ ký tự thừa, giữ nguyên Don't/wasn't)
+  // Luôn ưu tiên NGUYÊN VĂN tiêu đề YouTube gốc + biến thể giật tít (chống lệch A/B test title) + từ khóa lõi
   const exactOriginalTitle = cleanTikTokQuery(youtube.title) || cleanTikTokQuery(keywords.layer1[0] || "");
+  const altQuery1 = cleanTikTokQuery(keywords.layer2[0] || keywords.layer1[1] || "");
+  const altQuery2 = cleanTikTokQuery(keywords.layer2[1] || keywords.layer1[1] || "");
   const partQuery = cleanTikTokQuery(keywords.layer3[0] || "");
-  const altQuery = cleanTikTokQuery(keywords.layer2[0] || keywords.layer1[1] || "");
 
+  const pushUnique = (list: ApifyQueryEntry[], layer: 1 | 2 | 3 | 4, q: string) => {
+    const cleaned = q.trim();
+    if (!cleaned) return;
+    if (list.some((e) => e.query.toLowerCase() === cleaned.toLowerCase())) return;
+    list.push({ layer, query: cleaned });
+  };
+
+  // Luồng A (Săn Reup Mới): chạy cả tiêu đề gốc, biến thể đồng nghĩa (tóm được cả A/B test title & reup đổi chữ) và cụm Part/lõi
   const trackAQueries: ApifyQueryEntry[] = [];
-  if (exactOriginalTitle) trackAQueries.push({ layer: 1, query: exactOriginalTitle });
-  if (partQuery && partQuery.toLowerCase() !== exactOriginalTitle.toLowerCase()) {
-    trackAQueries.push({ layer: 3, query: partQuery });
-  }
+  pushUnique(trackAQueries, 1, exactOriginalTitle);
+  pushUnique(trackAQueries, 2, altQuery1);
+  pushUnique(trackAQueries, 3, partQuery);
 
+  // Luồng B (Top All-time): quét tab Top mặc định để bắt các clip lên Top tìm kiếm (kể cả khi Apify date filter bị giới hạn)
   const trackBQueries: ApifyQueryEntry[] = [];
-  if (exactOriginalTitle) trackBQueries.push({ layer: 1, query: exactOriginalTitle });
-  if (altQuery && altQuery.toLowerCase() !== exactOriginalTitle.toLowerCase()) {
-    trackBQueries.push({ layer: 2, query: altQuery });
+  pushUnique(trackBQueries, 1, exactOriginalTitle);
+  pushUnique(trackBQueries, 2, altQuery1);
+  if (altQuery2 && trackBQueries.length < 3) {
+    pushUnique(trackBQueries, 2, altQuery2);
   }
 
   const queryToLayer = new Map<string, 1 | 2 | 3 | 4>();
@@ -256,13 +310,13 @@ export async function searchTikTokWithApify(
   }
 
   const dynamicDateFilter = pickDynamicDateFilter(youtube);
-  const runRecentTrack = dynamicDateFilter !== "0" && trackAQueries.length > 0;
+  const runRecentTrack = dynamicDateFilter !== "ALL_TIME" && trackAQueries.length > 0;
 
   const baseOpts = {
     shouldDownloadVideos: false,
     shouldDownloadCovers: false,
-    shouldDownloadSubtitles: false,
     shouldDownloadSlideshowImages: false,
+    downloadSubtitlesOptions: "DOWNLOAD_SUBTITLES",
     proxyConfiguration: {
       useApifyProxy: true,
     },
@@ -276,9 +330,9 @@ export async function searchTikTokWithApify(
         ...baseOpts,
         searchQueries: trackAQueries.map((q) => q.query),
         searchSection: "/video",
-        searchSorting: "0",
-        searchDatePosted: dynamicDateFilter,
-        resultsPerPage: 16,
+        videoSearchSorting: "MOST_RELEVANT",
+        videoSearchDateFilter: dynamicDateFilter,
+        resultsPerPage: 12,
       })
     );
   }
@@ -288,7 +342,7 @@ export async function searchTikTokWithApify(
       ...baseOpts,
       searchQueries: trackBQueries.map((q) => q.query),
       searchSection: "",
-      resultsPerPage: 12,
+      resultsPerPage: 10,
     })
   );
 
@@ -327,36 +381,58 @@ export async function searchTikTokWithApify(
   );
 
   // Tách riêng suất để Luồng A (Reup mới đăng sau YouTube) KHÔNG BAO GIỜ bị Luồng B đè mất!
+  // Đồng thời giới hạn tối đa 2 clip / 1 tác giả (trừ chính chủ) để tránh 1 kênh spam chiếm hết top.
   const seen = new Set<string>();
+  const authorCounts = new Map<string, number>();
+  const officialLower = youtube.officialTikTokHandle?.toLowerCase() ?? null;
   const finalCandidates: RawTikTokCandidate[] = [];
 
-  // 1. Ưu tiên tối đa 18 suất đầu cho các clip mới đăng SAU ngày đăng YouTube (đặc trị kênh reup 5-10 tim!)
+  const canAccept = (c: RawTikTokCandidate): boolean => {
+    if (seen.has(c.url)) return false;
+    const handleKey = c.authorHandle?.toLowerCase();
+    if (handleKey && handleKey !== officialLower) {
+      const count = authorCounts.get(handleKey) ?? 0;
+      if (count >= 2) return false;
+    }
+    return true;
+  };
+
+  const accept = (c: RawTikTokCandidate) => {
+    seen.add(c.url);
+    const handleKey = c.authorHandle?.toLowerCase();
+    if (handleKey) {
+      authorCounts.set(handleKey, (authorCounts.get(handleKey) ?? 0) + 1);
+    }
+    finalCandidates.push(c);
+  };
+
+  // 1. Ưu tiên tối đa 20 suất đầu cho Luồng A (Reup mới) — xếp theo rank TRƯỚC để Top #1-#5 của CẢ 3 query đều được giữ!
   const recentAfterYt = recentParsed
     .filter((x) => x.candidate.isPostedAfterYouTube !== false)
     .sort((a, b) => {
-      if (a.candidate.matchedLayer !== b.candidate.matchedLayer) {
-        return a.candidate.matchedLayer - b.candidate.matchedLayer;
-      }
-      return a.rank - b.rank;
+      if (a.rank !== b.rank) return a.rank - b.rank;
+      return a.candidate.matchedLayer - b.candidate.matchedLayer;
     });
 
   for (const item of recentAfterYt) {
-    if (seen.has(item.candidate.url)) continue;
-    seen.add(item.candidate.url);
-    finalCandidates.push(item.candidate);
-    if (finalCandidates.length >= 18) break;
+    if (!canAccept(item.candidate)) continue;
+    accept(item.candidate);
+    if (finalCandidates.length >= 20) break;
   }
 
   // 2. Bổ sung thêm các clip từ Luồng B (Top Search toàn thời gian) lên đủ tối đa 30 clip
+  // Ưu tiên clip đăng sau YouTube (nếu có) trước clip cũ
   const topSorted = topParsed.sort((a, b) => {
+    const aAfter = a.candidate.isPostedAfterYouTube === true ? 1 : 0;
+    const bAfter = b.candidate.isPostedAfterYouTube === true ? 1 : 0;
+    if (aAfter !== bAfter) return bAfter - aAfter;
     if (a.rank !== b.rank) return a.rank - b.rank;
     return a.candidate.matchedLayer - b.candidate.matchedLayer;
   });
 
   for (const item of topSorted) {
-    if (seen.has(item.candidate.url)) continue;
-    seen.add(item.candidate.url);
-    finalCandidates.push(item.candidate);
+    if (!canAccept(item.candidate)) continue;
+    accept(item.candidate);
     if (finalCandidates.length >= 30) break;
   }
 

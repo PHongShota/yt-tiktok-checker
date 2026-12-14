@@ -157,14 +157,14 @@ def main() -> int:
         )
         return 0
 
-    # Bước 2: Không có phụ đề text -> tải file nhỏ nhất (audio-only hoặc video nén <= 8MB) để Gemini nghe trực tiếp
+    # Bước 2: Không có phụ đề text -> ưu tiên tải video nén nhỏ nhất (mp4 <= 8MB) để Gemini vừa NGHE lời thoại vừa ĐỌC chữ tiêu đề/Part in trên khung hình!
     tmp_dir = tempfile.mkdtemp(prefix="tt_verify_")
     out_tmpl = os.path.join(tmp_dir, "clip.%(ext)s")
 
     dl_opts = {
         **base_opts,
         "noprogress": True,
-        "format": "worstaudio[filesize<8M]/worst[filesize<8M]/worstaudio/worst",
+        "format": "worst[ext=mp4][filesize<8M]/worst[filesize<8M]/worstaudio[filesize<8M]/worst",
         "max_filesize": MAX_MEDIA_BYTES,
         "outtmpl": out_tmpl,
     }

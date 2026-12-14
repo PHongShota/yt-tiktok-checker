@@ -4,12 +4,14 @@ Trích xuất metadata và transcript từ một video YouTube không cần YouT
 Sử dụng yt-dlp + youtube-transcript-api (có fallback sang phụ đề yt-dlp nếu cần).
 """
 
+import html
 import json
 import os
 import re
 import sys
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -259,8 +261,188 @@ def compute_age_hours(upload_date_str: Optional[str], timestamp: Optional[int]) 
     return None, None, False
 
 
-def fetch_fallback_metadata(video_id: str, canonical_url: str) -> Optional[Dict[str, Any]]:
+def parse_iso_date(iso_str: Optional[str]) -> Tuple[Optional[str], Optional[int]]:
+    if not iso_str:
+        return None, None
+    s = str(iso_str).strip()
+    upload_date = s[:10].replace("-", "") if re.match(r"^\d{4}-\d{2}-\d{2}", s) else None
+    ts = None
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        ts = int(dt.timestamp())
+    except Exception:
+        pass
+    return upload_date, ts
+
+
+def call_innertube_player(video_id: str, client_name: str, client_version: str, user_agent: str) -> Optional[Dict[str, Any]]:
+    payload = json.dumps({
+        "videoId": video_id,
+        "context": {
+            "client": {
+                "clientName": client_name,
+                "clientVersion": client_version,
+                "hl": "en",
+                "gl": "US",
+            }
+        },
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": user_agent,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="ignore"))
+    except Exception:
+        return None
+
+
+def fetch_innertube_caption_segments(caption_tracks: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], Optional[str], str]:
+    if not caption_tracks:
+        return [], None, "none"
+
+    preferred = ["vi", "en", "en-US", "en-GB"]
+
+    def track_priority(tr: Dict[str, Any]) -> Tuple[int, int]:
+        lang = str(tr.get("languageCode") or "")
+        is_auto = 1 if tr.get("kind") == "asr" else 0
+        lang_rank = preferred.index(lang) if lang in preferred else (len(preferred) if lang.startswith("en") else len(preferred) + 1)
+        return (is_auto, lang_rank)
+
+    ordered = sorted(caption_tracks, key=track_priority)
+    for tr in ordered[:3]:
+        base_url = tr.get("baseUrl")
+        if not base_url:
+            continue
+        try:
+            req = urllib.request.Request(
+                base_url,
+                headers={"User-Agent": "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip"},
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                raw_xml = resp.read().decode("utf-8", errors="ignore")
+            if not raw_xml.strip().startswith("<"):
+                continue
+            root = ET.fromstring(raw_xml)
+            segments: List[Dict[str, Any]] = []
+            # Format srv3 (<p t="ms" d="ms">...</p>)
+            for p in root.findall(".//p"):
+                txt = clean_caption_text(html.unescape("".join(p.itertext())))
+                if not txt:
+                    continue
+                t_ms = float(p.attrib.get("t", "0") or 0)
+                d_ms = float(p.attrib.get("d", "0") or 0)
+                segments.append({"start": t_ms / 1000.0, "duration": d_ms / 1000.0, "text": txt})
+            # Legacy XML (<text start="sec" dur="sec">...</text>)
+            if not segments:
+                for node in root.findall(".//text"):
+                    txt = clean_caption_text(html.unescape("".join(node.itertext())))
+                    if not txt:
+                        continue
+                    start_s = float(node.attrib.get("start", "0") or 0)
+                    dur_s = float(node.attrib.get("dur", "0") or 0)
+                    segments.append({"start": start_s, "duration": dur_s, "text": txt})
+            if segments:
+                lang = str(tr.get("languageCode") or "") or None
+                src = "auto" if tr.get("kind") == "asr" else "manual"
+                return segments, lang, src
+        except Exception:
+            continue
+
+    return [], None, "none"
+
+
+def fetch_rss_upload_date(channel_id: Optional[str], video_id: str) -> Tuple[Optional[str], Optional[int]]:
+    if not channel_id:
+        return None, None
+    try:
+        rss_url = f"https://www.youtube.com/feeds/videos.xml?channel_id={urllib.parse.quote(channel_id)}"
+        req = urllib.request.Request(rss_url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            xml_text = resp.read().decode("utf-8", errors="ignore")
+        root = ET.fromstring(xml_text)
+        ns = {
+            "atom": "http://www.w3.org/2005/Atom",
+            "yt": "http://www.youtube.com/xml/schemas/2015",
+        }
+        for entry in root.findall("atom:entry", ns):
+            vid_el = entry.find("yt:videoId", ns)
+            if vid_el is not None and (vid_el.text or "").strip() == video_id:
+                pub_el = entry.find("atom:published", ns)
+                if pub_el is not None and pub_el.text:
+                    return parse_iso_date(pub_el.text)
+    except Exception:
+        pass
+    return None, None
+
+
+def fetch_innertube_metadata(video_id: str) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Lấy metadata + captionTracks trực tiếp qua YouTube InnerTube (ANDROID + WEB), ổn định hơn trên Render Cloud."""
+    android_data = call_innertube_player(
+        video_id,
+        "ANDROID",
+        "20.10.38",
+        "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
+    )
+    web_data = call_innertube_player(
+        video_id,
+        "WEB",
+        "2.20250101.00.00",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    )
+
+    vd = (android_data or {}).get("videoDetails") or (web_data or {}).get("videoDetails") or {}
+    if not vd or not vd.get("title"):
+        return None, []
+
+    mf = (
+        ((web_data or {}).get("microformat") or {}).get("playerMicroformatRenderer")
+        or ((android_data or {}).get("microformat") or {}).get("playerMicroformatRenderer")
+        or {}
+    )
+    pub_raw = mf.get("publishDate") or mf.get("uploadDate")
+    upload_date, ts = parse_iso_date(pub_raw)
+
+    channel_id = vd.get("channelId")
+    if not upload_date and channel_id:
+        upload_date, ts = fetch_rss_upload_date(channel_id, video_id)
+
+    thumbs = (vd.get("thumbnail") or {}).get("thumbnails") or []
+    best_thumb = thumbs[-1].get("url") if thumbs else f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
+
+    caption_tracks = (
+        (((android_data or {}).get("captions") or {}).get("playerCaptionsTracklistRenderer") or {}).get("captionTracks")
+        or (((web_data or {}).get("captions") or {}).get("playerCaptionsTracklistRenderer") or {}).get("captionTracks")
+        or []
+    )
+
+    info = {
+        "title": vd.get("title") or "",
+        "channel": vd.get("author") or "",
+        "channel_id": channel_id,
+        "channel_url": f"https://www.youtube.com/channel/{channel_id}" if channel_id else None,
+        "upload_date": upload_date,
+        "timestamp": ts,
+        "view_count": int(vd.get("viewCount") or 0),
+        "duration": int(vd.get("lengthSeconds") or 0),
+        "thumbnail": best_thumb,
+        "description": vd.get("shortDescription") or "",
+        "tags": vd.get("keywords") or [],
+        "chapters": [],
+    }
+    return info, caption_tracks
+
+
+def fetch_fallback_metadata(video_id: str, canonical_url: str) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
     """Fallback khi yt-dlp bị YouTube giới hạn IP trên server Cloud (Render/AWS)."""
+    caption_tracks: List[Dict[str, Any]] = []
+
     # 1. Nếu người dùng có cấu hình YOUTUBE_API_KEY (miễn phí 10,000 req/ngày) -> cực kỳ ổn định trên Cloud
     yt_api_key = os.environ.get("YOUTUBE_API_KEY", "").strip()
     if yt_api_key:
@@ -277,37 +459,39 @@ def fetch_fallback_metadata(video_id: str, canonical_url: str) -> Optional[Dict[
                 item = items[0]
                 snip = item.get("snippet") or {}
                 stats = item.get("statistics") or {}
-                pub = str(snip.get("publishedAt") or "")
-                upload_date = pub[:10].replace("-", "") if len(pub) >= 10 else None
-                ts = None
-                if pub:
-                    try:
-                        ts = int(datetime.fromisoformat(pub.replace("Z", "+00:00")).timestamp())
-                    except Exception:
-                        pass
+                upload_date, ts = parse_iso_date(snip.get("publishedAt"))
                 thumbs = snip.get("thumbnails") or {}
                 thumb = (
                     (thumbs.get("high") or {}).get("url")
                     or (thumbs.get("medium") or {}).get("url")
                     or f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
                 )
-                return {
-                    "title": snip.get("title") or "",
-                    "channel": snip.get("channelTitle") or "",
-                    "channel_url": f"https://www.youtube.com/channel/{snip.get('channelId')}" if snip.get("channelId") else None,
-                    "upload_date": upload_date,
-                    "timestamp": ts,
-                    "view_count": int(stats.get("viewCount") or 0),
-                    "duration": 0,
-                    "thumbnail": thumb,
-                    "description": snip.get("description") or "",
-                    "tags": snip.get("tags") or [],
-                    "chapters": [],
-                }
+                return (
+                    {
+                        "title": snip.get("title") or "",
+                        "channel": snip.get("channelTitle") or "",
+                        "channel_id": snip.get("channelId"),
+                        "channel_url": f"https://www.youtube.com/channel/{snip.get('channelId')}" if snip.get("channelId") else None,
+                        "upload_date": upload_date,
+                        "timestamp": ts,
+                        "view_count": int(stats.get("viewCount") or 0),
+                        "duration": 0,
+                        "thumbnail": thumb,
+                        "description": snip.get("description") or "",
+                        "tags": snip.get("tags") or [],
+                        "chapters": [],
+                    },
+                    caption_tracks,
+                )
         except Exception:
             pass
 
-    # 2. Fallback không cần key: YouTube oEmbed (hầu như không bao giờ bị chặn trên Cloud)
+    # 2. InnerTube API (ANDROID + WEB) -> lấy đủ title, ngày đăng, lượt xem, mô tả, tags và captionTracks!
+    innertube_info, caption_tracks = fetch_innertube_metadata(video_id)
+    if innertube_info and innertube_info.get("title"):
+        return innertube_info, caption_tracks
+
+    # 3. Fallback không cần key: YouTube oEmbed (hầu như không bao giờ bị chặn trên Cloud)
     info: Dict[str, Any] = {}
     try:
         oembed_url = f"https://www.youtube.com/oembed?url={urllib.parse.quote(canonical_url, safe='')}&format=json"
@@ -319,32 +503,32 @@ def fetch_fallback_metadata(video_id: str, canonical_url: str) -> Optional[Dict[
         info["channel_url"] = oe.get("author_url")
         info["thumbnail"] = oe.get("thumbnail_url") or f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
     except Exception:
-        return None
+        return None, []
 
-    # 3. Cố gắng đọc thêm ngày đăng / mô tả / lượt xem từ HTML trang watch (best-effort)
+    # 4. Cố gắng đọc thêm ngày đăng / mô tả / lượt xem từ HTML trang watch (best-effort)
     try:
         req = urllib.request.Request(
             canonical_url,
             headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36", "Accept-Language": "en-US,en;q=0.9"},
         )
         with urllib.request.urlopen(req, timeout=12) as resp:
-            html = resp.read().decode("utf-8", errors="ignore")
+            html_doc = resp.read().decode("utf-8", errors="ignore")
 
-        m_date = re.search(r'"publishDate":"(\d{4}-\d{2}-\d{2})"', html) or re.search(
-            r'itemprop="datePublished"\s+content="(\d{4}-\d{2}-\d{2})"', html
+        m_date = re.search(r'"publishDate":"(\d{4}-\d{2}-\d{2})"', html_doc) or re.search(
+            r'itemprop="datePublished"\s+content="(\d{4}-\d{2}-\d{2})"', html_doc
         )
         if m_date:
             info["upload_date"] = m_date.group(1).replace("-", "")
 
-        m_views = re.search(r'"viewCount":"(\d+)"', html)
+        m_views = re.search(r'"viewCount":"(\d+)"', html_doc)
         if m_views:
             info["view_count"] = int(m_views.group(1))
 
-        m_dur = re.search(r'"lengthSeconds":"(\d+)"', html)
+        m_dur = re.search(r'"lengthSeconds":"(\d+)"', html_doc)
         if m_dur:
             info["duration"] = int(m_dur.group(1))
 
-        m_desc = re.search(r'"shortDescription":"((?:\\.|[^"\\])*)"', html)
+        m_desc = re.search(r'"shortDescription":"((?:\\.|[^"\\])*)"', html_doc)
         if m_desc:
             try:
                 info["description"] = json.loads(f'"{m_desc.group(1)}"')
@@ -353,7 +537,7 @@ def fetch_fallback_metadata(video_id: str, canonical_url: str) -> Optional[Dict[
     except Exception:
         pass
 
-    return info
+    return info, caption_tracks
 
 
 def main() -> int:
@@ -370,6 +554,8 @@ def main() -> int:
     canonical_url = f"https://www.youtube.com/watch?v={video_id}"
 
     info: Optional[Dict[str, Any]] = None
+    innertube_captions: List[Dict[str, Any]] = []
+    innertube_tried = False
     ytdlp_err: Optional[str] = None
 
     try:
@@ -382,6 +568,11 @@ def main() -> int:
             "noplaylist": True,
             "socket_timeout": 20,
             "extract_flat": False,
+            "extractor_args": {
+                "youtube": {
+                    "player_client": ["android", "ios", "tv_embedded", "web"],
+                }
+            },
         }
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(canonical_url, download=False)
@@ -389,7 +580,21 @@ def main() -> int:
         ytdlp_err = str(exc)
 
     if not info:
-        info = fetch_fallback_metadata(video_id, canonical_url)
+        info, innertube_captions = fetch_fallback_metadata(video_id, canonical_url)
+        innertube_tried = True
+    elif not info.get("upload_date") and not info.get("timestamp"):
+        # Nếu yt-dlp không lấy được ngày đăng thì bù bằng InnerTube/RSS
+        extra_info, extra_caps = fetch_innertube_metadata(video_id)
+        innertube_tried = True
+        if extra_info:
+            info["upload_date"] = info.get("upload_date") or extra_info.get("upload_date")
+            info["timestamp"] = info.get("timestamp") or extra_info.get("timestamp")
+            if not info.get("description") and extra_info.get("description"):
+                info["description"] = extra_info["description"]
+            if not info.get("view_count") and extra_info.get("view_count"):
+                info["view_count"] = extra_info["view_count"]
+        if extra_caps:
+            innertube_captions = extra_caps
 
     if not info:
         print(
@@ -407,10 +612,15 @@ def main() -> int:
         info.get("upload_date"), info.get("timestamp")
     )
 
-    # Trích xuất transcript (Tầng 1: youtube-transcript-api -> Tầng 2: yt-dlp subtitles)
+    # Trích xuất transcript (Tầng 1: youtube-transcript-api -> Tầng 2: yt-dlp subtitles -> Tầng 3: InnerTube captionTracks)
     segments, lang, source_type = fetch_transcript_via_api(video_id)
     if not segments:
         segments, lang, source_type = fetch_transcript_via_ytdlp_info(info)
+    if not segments:
+        if not innertube_captions and not innertube_tried:
+            _, innertube_captions = fetch_innertube_metadata(video_id)
+        if innertube_captions:
+            segments, lang, source_type = fetch_innertube_caption_segments(innertube_captions)
 
     hook_15s, intro_60s, summary_excerpt, full_transcript = build_transcript_slices(segments)
 

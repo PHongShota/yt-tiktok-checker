@@ -47,6 +47,8 @@ export function SettingsModal({ open, settings, onClose, onSaved }: SettingsModa
   const [clearApifyToken, setClearApifyToken] = useState(false);
   const [serperApiKey, setSerperApiKey] = useState("");
   const [clearSerperKey, setClearSerperKey] = useState(false);
+  const [youtubeApiKey, setYoutubeApiKey] = useState("");
+  const [clearYoutubeApiKey, setClearYoutubeApiKey] = useState(false);
   const [searchMode, setSearchMode] = useState<SearchMode>("apify");
   const [earlyExit, setEarlyExit] = useState(false);
   const [useCache, setUseCache] = useState(true);
@@ -60,6 +62,8 @@ export function SettingsModal({ open, settings, onClose, onSaved }: SettingsModa
       setClearApifyToken(false);
       setSerperApiKey("");
       setClearSerperKey(false);
+      setYoutubeApiKey("");
+      setClearYoutubeApiKey(false);
       setSearchMode(settings.searchMode);
       setEarlyExit(settings.earlyExit);
       setUseCache(settings.useCache);
@@ -84,6 +88,8 @@ export function SettingsModal({ open, settings, onClose, onSaved }: SettingsModa
           clearApifyToken,
           serperApiKey: serperApiKey.trim() || undefined,
           clearSerperKey,
+          youtubeApiKey: youtubeApiKey.trim() || undefined,
+          clearYoutubeApiKey,
           searchMode,
           earlyExit,
           useCache,
@@ -101,6 +107,8 @@ export function SettingsModal({ open, settings, onClose, onSaved }: SettingsModa
       setClearApifyToken(false);
       setSerperApiKey("");
       setClearSerperKey(false);
+      setYoutubeApiKey("");
+      setClearYoutubeApiKey(false);
       setMessage({ type: "ok", text: "Đã lưu vào file .env.local và áp dụng ngay!" });
     } catch (err) {
       setMessage({
@@ -284,6 +292,65 @@ export function SettingsModal({ open, settings, onClose, onSaved }: SettingsModa
                 <Check className="h-3 w-3" /> Đã cấu hình ({settings.serperKeyMasked})
               </p>
             ) : null}
+          </div>
+
+          {/* YouTube Data API v3 Key */}
+          <div>
+            <div className="mb-1.5 flex items-center justify-between">
+              <label className="text-xs font-semibold uppercase tracking-wider text-zinc-300">
+                YouTube Data API Key <span className="text-red-400">(Khuyên dùng trên Render)</span>
+              </label>
+              <a
+                href="https://console.cloud.google.com/apis/library/youtube.googleapis.com"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex items-center gap-1 text-xs text-red-400 hover:underline"
+              >
+                Miễn phí 10.000 lượt/ngày <ExternalLink className="h-3 w-3" />
+              </a>
+            </div>
+            <div className="flex gap-2">
+              <input
+                type="password"
+                value={youtubeApiKey}
+                onChange={(e) => {
+                  setYoutubeApiKey(e.target.value);
+                  setClearYoutubeApiKey(false);
+                }}
+                placeholder={
+                  settings?.hasYoutubeApiKey && !clearYoutubeApiKey
+                    ? `Đang dùng: ${settings.youtubeApiKeyMasked} (để trống nếu giữ nguyên)`
+                    : "Dán YouTube Data API v3 Key (AIza...)"
+                }
+                className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-red-500 focus:outline-none"
+              />
+              {settings?.hasYoutubeApiKey && !clearYoutubeApiKey && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setYoutubeApiKey("");
+                    setClearYoutubeApiKey(true);
+                  }}
+                  title="Xóa YouTube API Key"
+                  className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 text-zinc-400 hover:border-rose-500/60 hover:text-rose-400"
+                >
+                  <Trash2 className="h-4 w-4" />
+                </button>
+              )}
+            </div>
+            {clearYoutubeApiKey ? (
+              <p className="mt-1 text-xs text-amber-400">
+                Sẽ xóa YouTube API Key khi bấm Lưu.
+              </p>
+            ) : settings?.hasYoutubeApiKey ? (
+              <p className="mt-1 flex items-center gap-1 text-xs text-red-400">
+                <Check className="h-3 w-3" /> Đã cấu hình ({settings.youtubeApiKeyMasked}) — luôn lấy đủ ngày đăng & lượt xem trên Cloud
+              </p>
+            ) : (
+              <p className="mt-1 text-xs text-zinc-500">
+                Giúp lấy chuẩn 100% ngày đăng, lượt xem & mô tả YouTube khi chạy trên Render (cũng có thể đặt ở biến môi trường YOUTUBE_API_KEY).
+              </p>
+            )}
           </div>
 
           {/* Search Mode */}
