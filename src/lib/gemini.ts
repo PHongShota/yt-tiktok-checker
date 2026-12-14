@@ -16,18 +16,18 @@ import type {
   YouTubeMetadata,
 } from "./types";
 
-const PRIMARY_MODEL = (process.env.GEMINI_MODEL || "gemini-3.5-flash-lite").trim();
+const PRIMARY_MODEL = (process.env.GEMINI_MODEL || "gemini-2.5-flash").trim();
 const MODEL_CANDIDATES = Array.from(
   new Set([
     PRIMARY_MODEL,
-    "gemini-3.5-flash-lite",
-    "gemini-3.5-flash",
-    "gemini-3.0-flash",
     "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-2.0-flash",
+    "gemini-2.0-flash-lite",
   ])
 );
 
-async function withRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
+async function withRetry<T>(fn: () => Promise<T>, maxRetries = 1): Promise<T> {
   let lastError: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
@@ -39,11 +39,13 @@ async function withRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
         msg.includes("429") ||
         msg.includes("503") ||
         msg.includes("RESOURCE_EXHAUSTED") ||
-        msg.includes("UNAVAILABLE");
+        msg.includes("UNAVAILABLE") ||
+        msg.toLowerCase().includes("high demand") ||
+        msg.toLowerCase().includes("overloaded");
       if (!isRetryable || attempt === maxRetries) {
         throw err;
       }
-      await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+      await new Promise((r) => setTimeout(r, 1200 * (attempt + 1)));
     }
   }
   throw lastError;
@@ -59,11 +61,18 @@ async function callWithModelFallback<T>(
     } catch (err) {
       lastError = err;
       const msg = err instanceof Error ? err.message : String(err);
-      const isModelNotFound =
+      const lower = msg.toLowerCase();
+      const shouldFallback =
         msg.includes("404") ||
         msg.includes("NOT_FOUND") ||
-        msg.includes("no longer available");
-      if (!isModelNotFound) {
+        lower.includes("no longer available") ||
+        msg.includes("503") ||
+        msg.includes("UNAVAILABLE") ||
+        msg.includes("429") ||
+        msg.includes("RESOURCE_EXHAUSTED") ||
+        lower.includes("high demand") ||
+        lower.includes("overloaded");
+      if (!shouldFallback) {
         throw err;
       }
     }
