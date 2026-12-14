@@ -419,14 +419,12 @@ function parseApifyItems(
 }
 
 /**
- * Thuật toán Săn Reup Đa Động Cơ (Multi-Engine Dual-Track):
- * - Luồng 1 (novi/advanced-search-tiktok-api — Relevance + publishTime WEEK/MONTH):
- *   Hoạt động tốt trên cả Free Plan Apify (chỉ $0.0004/clip, không dính lỗi Device ID 2483 của clockworks)!
- *   Tóm chuẩn các clip mới đăng 3-7 ngày (kể cả 10 tim hay 1280 tim như FonggVincenzo, Will Haunts, TekVyn).
- * - Luồng 2 (novi/advanced-search-tiktok-api — Most Recent sortType=2):
- *   Xếp thẳng clip mới đăng lên #1 kể cả vừa đăng 0-10 tim!
- * - Luồng 3 (clockworks/tiktok-scraper — Top tab sạch + proxyCountryCode + subtitleLinks):
- *   Lưới dự phòng song song & lấy sẵn link phụ đề WebVTT miễn phí.
+ * Thuật toán Săn Reup Siêu Tiết Kiệm (2 Luồng Tinh Gọn + Fallback Dự Phòng):
+ * - Chỉ chạy tối đa 2 luồng `novi/advanced-search-tiktok-api` song song (~$0.012/luồng -> ~$0.024/video,
+ *   gói $5 miễn phí quét được ~200 video/tháng thay vì chỉ ~45 video!).
+ *   + Luồng 1: Nguyên văn tiêu đề gốc (sortType=0 Relevance + publishTime WEEK/MONTH, limit=30).
+ *   + Luồng 2: Biến thể đảo trật tự / đồng nghĩa chống lệch A/B title (hoặc sortType=2 Most Recent nếu không có biến thể).
+ * - Chỉ gọi `clockworks/tiktok-scraper` dự phòng khi cả 2 luồng `novi` đều lỗi hoặc trả về 0 clip.
  */
 export async function searchTikTokWithApify(
   apiToken: string,
@@ -452,29 +450,15 @@ export async function searchTikTokWithApify(
         ? altQuery1
         : "";
 
-  const tertiaryQuery =
-    altQuery1 &&
-    altQuery1.toLowerCase() !== exactOriginalTitle.toLowerCase() &&
-    altQuery1.toLowerCase() !== secondaryQuery.toLowerCase()
-      ? altQuery1
-      : "";
-
   const queryToLayer = new Map<string, 1 | 2 | 3 | 4>();
   if (exactOriginalTitle) queryToLayer.set(exactOriginalTitle.toLowerCase(), 1);
   if (secondaryQuery) {
     queryToLayer.set(secondaryQuery.toLowerCase(), secondaryQuery === naturalOrderTitle ? 1 : 2);
   }
-  if (tertiaryQuery) queryToLayer.set(tertiaryQuery.toLowerCase(), 2);
 
   const country = detectProxyCountry(youtube.title);
   const publishTime = pickNoviPublishTime(youtube);
   const runRecentFilter = publishTime !== "ALL_TIME";
-
-  // Chạy song song các luồng độc lập (mỗi call 1 query -> nhanh ~5-8s, không bị query trước ăn hết limit, biết chuẩn 100% rank #1,#2,#3!):
-  // 1) novi_relevance_exact: Tiêu đề gốc + sortType=0 (Relevance) + publishTime (WEEK/MONTH) -> tóm ngay #1 như TekVyn / FonggVincenzo!
-  // 2) novi_relevance_alt: Biến thể đảo trật tự / đồng nghĩa (chống lệch A/B test title) + sortType=0 + publishTime -> tóm Will Haunts!
-  // 3) novi_latest_exact: Tiêu đề gốc + sortType=2 (Most Recent) + publishTime -> tóm sạch reup mới đăng 0-10 tim!
-  // 4) clockworks_top: Tab Top mặc định sạch (không filter lỗi 2483) làm lưới dự phòng + lấy sẵn subtitleLinks.
 
   const taskList: {
     name: string;
@@ -518,28 +502,7 @@ export async function searchTikTokWithApify(
         fetchUserBio: false,
       }),
     });
-  }
-
-  if (tertiaryQuery) {
-    taskList.push({
-      name: "novi_relevance_alt2",
-      label: "REUP_RECENT",
-      query: tertiaryQuery,
-      layer: 2,
-      promise: runApifyActor(NOVI_ACTOR_ID, apiToken, {
-        keywords: [tertiaryQuery],
-        limit: 30,
-        isUnlimited: false,
-        region: country,
-        sortType: 0,
-        publishTime: runRecentFilter ? publishTime : "ALL_TIME",
-        includeSearchTerms: true,
-        fetchUserBio: false,
-      }),
-    });
-  }
-
-  if (runRecentFilter) {
+  } else if (runRecentFilter) {
     taskList.push({
       name: "novi_latest_exact",
       label: "REUP_RECENT",
@@ -557,23 +520,6 @@ export async function searchTikTokWithApify(
       }),
     });
   }
-
-  taskList.push({
-    name: "clockworks_top",
-    label: "TOP_ALLTIME",
-    query: exactOriginalTitle,
-    layer: 1,
-    promise: runApifyActor(CLOCKWORKS_ACTOR_ID, apiToken, {
-      searchQueries: [exactOriginalTitle],
-      searchSection: "",
-      resultsPerPage: 10,
-      proxyCountryCode: country,
-      shouldDownloadVideos: false,
-      shouldDownloadCovers: false,
-      shouldDownloadSlideshowImages: false,
-      downloadSubtitlesOptions: "DOWNLOAD_SUBTITLES",
-    }),
-  });
 
   const settled = await Promise.allSettled(taskList.map((t) => t.promise));
 
@@ -597,16 +543,46 @@ export async function searchTikTokWithApify(
         meta.label
       );
       console.log(`[Apify:${meta.name}] raw=${res.value.length}, parsed=${parsed.length}`);
-      if (meta.label === "REUP_RECENT") {
-        recentParsed.push(...parsed);
-      } else {
-        topParsed.push(...parsed);
-      }
+      recentParsed.push(...parsed);
     } else {
       console.error(`[Apify:${meta.name}] FAILED:`, res.reason);
       if (!firstError) {
         firstError = res.reason;
       }
+    }
+  }
+
+  // Chỉ gọi clockworks dự phòng nếu Novi trả về 0 clip (và không phải lỗi hết hạn mức 401/402/403)
+  const errStr = firstError instanceof Error ? firstError.message : String(firstError ?? "");
+  const isBillingOrAuthError =
+    errStr.includes("hết hạn mức") || errStr.includes("không hợp lệ") || errStr.includes("chưa có quyền");
+
+  if (recentParsed.length === 0 && !isBillingOrAuthError && exactOriginalTitle) {
+    try {
+      const cwRaw = await runApifyActor(CLOCKWORKS_ACTOR_ID, apiToken, {
+        searchQueries: [exactOriginalTitle],
+        searchSection: "",
+        resultsPerPage: 12,
+        proxyCountryCode: country,
+        shouldDownloadVideos: false,
+        shouldDownloadCovers: false,
+        shouldDownloadSlideshowImages: false,
+        downloadSubtitlesOptions: "DOWNLOAD_SUBTITLES",
+      });
+      succeededTasks++;
+      queriesExecuted++;
+      const cwParsed = parseApifyItems(
+        cwRaw,
+        queryToLayer,
+        exactOriginalTitle,
+        youtube.uploadDate,
+        "TOP_ALLTIME"
+      );
+      console.log(`[Apify:clockworks_fallback] raw=${cwRaw.length}, parsed=${cwParsed.length}`);
+      topParsed.push(...cwParsed);
+    } catch (cwErr) {
+      console.error("[Apify:clockworks_fallback] FAILED:", cwErr);
+      if (!firstError) firstError = cwErr;
     }
   }
 

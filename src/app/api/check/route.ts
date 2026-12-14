@@ -183,15 +183,63 @@ export async function POST(req: Request) {
           let candidates: RawTikTokCandidate[] = [];
           let queriesExecuted = 0;
           let earlyExited = false;
+          let fallbackNotice = "";
 
           if (effectiveSearchMode === "apify") {
-            const apifyRes = await searchTikTokWithApify(
-              config.apifyApiToken,
-              analysis.keywords,
-              youtube
-            );
-            candidates = apifyRes.candidates;
-            queriesExecuted = apifyRes.queriesExecuted;
+            try {
+              const apifyRes = await searchTikTokWithApify(
+                config.apifyApiToken,
+                analysis.keywords,
+                youtube
+              );
+              candidates = apifyRes.candidates;
+              queriesExecuted = apifyRes.queriesExecuted;
+            } catch (apifyErr) {
+              const apifyMsg = apifyErr instanceof Error ? apifyErr.message : String(apifyErr);
+              const isApifyQuota =
+                apifyMsg.includes("hết hạn mức") || apifyMsg.includes("402") || apifyMsg.includes("403");
+              if (!isApifyQuota) {
+                throw apifyErr;
+              }
+              // Tự động dự phòng sang Serper (nếu có) hoặc Gemini Grounding khi Apify hết credit miễn phí!
+              if (hasSerper) {
+                effectiveSearchMode = "serper";
+                fallbackNotice = " [Apify hết hạn mức — đã tự chuyển sang Serper Google]";
+                send({
+                  type: "item_progress",
+                  index: i,
+                  videoId,
+                  step: "search",
+                  message: "Apify hết hạn mức miễn phí — đang tự động chuyển sang quét qua Serper.dev...",
+                });
+                const serperRes = await searchTikTokWithSerper(
+                  config.serperApiKey,
+                  analysis.keywords,
+                  youtube,
+                  { earlyExit: config.earlyExit }
+                );
+                candidates = serperRes.candidates;
+                queriesExecuted = serperRes.queriesExecuted;
+                earlyExited = serperRes.earlyExited;
+              } else {
+                effectiveSearchMode = "gemini_grounding";
+                fallbackNotice = " [Apify hết hạn mức — đã tự chuyển sang Gemini Search]";
+                send({
+                  type: "item_progress",
+                  index: i,
+                  videoId,
+                  step: "search",
+                  message: "Apify hết hạn mức miễn phí — đang tự động chuyển sang Gemini Google Search...",
+                });
+                const groundRes = await searchTikTokWithGeminiGrounding(
+                  config.geminiApiKey,
+                  analysis.keywords,
+                  youtube
+                );
+                candidates = groundRes.candidates;
+                queriesExecuted = groundRes.queriesExecuted;
+              }
+            }
           } else if (effectiveSearchMode === "apify_serper") {
             const [apifySettled, serperSettled] = await Promise.allSettled([
               searchTikTokWithApify(config.apifyApiToken, analysis.keywords, youtube),
@@ -299,7 +347,7 @@ export async function POST(req: Request) {
             keywords: analysis.keywords,
             trafficLight: analysis.trafficLight,
             overallStatus: verified.overallStatus,
-            statusReason: verified.statusReason,
+            statusReason: `${verified.statusReason}${fallbackNotice}`,
             matches: verified.matches,
             rawCandidateCount: candidates.length,
           };
