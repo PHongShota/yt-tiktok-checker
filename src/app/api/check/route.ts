@@ -33,7 +33,7 @@ function mergeCandidates(
       byUrl.set(item.url, item);
     }
   }
-  return Array.from(byUrl.values()).slice(0, 30);
+  return Array.from(byUrl.values()).slice(0, 35);
 }
 
 export async function POST(req: Request) {
@@ -255,12 +255,12 @@ export async function POST(req: Request) {
             candidates
           );
 
-          // Bước 4: Tự động soi sâu Transcript / Audio / Cover OCR của Top 6 clip TikTok nghi ngờ nhất
+          // Bước 4: Tự động soi sâu Transcript / Audio / Cover OCR của Top 8 clip TikTok nghi ngờ nhất
           const videoMatchesCount = verified.matches.filter((m) =>
             m.url.includes("/video/")
           ).length;
           if (videoMatchesCount > 0) {
-            const topCount = Math.min(6, videoMatchesCount);
+            const topCount = Math.min(8, videoMatchesCount);
             send({
               type: "item_progress",
               index: i,
@@ -273,7 +273,7 @@ export async function POST(req: Request) {
               youtube,
               analysis.summaryVi,
               verified.matches,
-              6
+              8
             );
           }
 

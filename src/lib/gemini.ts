@@ -603,10 +603,26 @@ ${JSON.stringify(candidatesPayload, null, 2)}
     }
   }
 
-  // Luôn đưa Chính chủ & Reup trực tiếp lên đầu tiên (ưu tiên luồng mới + rank cao), sau đó mới tới điểm số
+  // Luôn đưa Chính chủ & Reup trực tiếp lên đầu tiên (ưu tiên chắc chắn đăng sau YouTube + luồng mới + rank cao)
   kept.sort((a, b) => {
-    const aPrio = a.isOfficialAccount ? 4 : a.isLikelyDirectReup && a.isRecentReupTrack ? 3 : a.isLikelyDirectReup ? 2 : 1;
-    const bPrio = b.isOfficialAccount ? 4 : b.isLikelyDirectReup && b.isRecentReupTrack ? 3 : b.isLikelyDirectReup ? 2 : 1;
+    const aPrio = a.isOfficialAccount
+      ? 5
+      : a.isLikelyDirectReup && a.isPostedAfterYouTube === true
+        ? 4
+        : a.isLikelyDirectReup && a.isRecentReupTrack
+          ? 3
+          : a.isLikelyDirectReup
+            ? 2
+            : 1;
+    const bPrio = b.isOfficialAccount
+      ? 5
+      : b.isLikelyDirectReup && b.isPostedAfterYouTube === true
+        ? 4
+        : b.isLikelyDirectReup && b.isRecentReupTrack
+          ? 3
+          : b.isLikelyDirectReup
+            ? 2
+            : 1;
     if (aPrio !== bPrio) return bPrio - aPrio;
     if (b.matchScore !== a.matchScore) return b.matchScore - a.matchScore;
     return (a.searchRank ?? 99) - (b.searchRank ?? 99);
@@ -985,7 +1001,7 @@ export async function deepVerifyTopTikTokMatches(
   youtube: YouTubeMetadata,
   summaryVi: string,
   matches: VerifiedTikTokMatch[],
-  topN = 6
+  topN = 8
 ): Promise<{
   matches: VerifiedTikTokMatch[];
   overallStatus: OverallStatus;
@@ -1020,8 +1036,8 @@ export async function deepVerifyTopTikTokMatches(
     targetIndices.push(i);
   }
 
-  // Worker pool concurrency = 3
-  const CONCURRENCY = 3;
+  // Worker pool concurrency = 4 (2 đợt cho Top 8 clip)
+  const CONCURRENCY = 4;
   let cursor = 0;
   const workers = Array.from({ length: Math.min(CONCURRENCY, targetIndices.length) }, async () => {
     while (cursor < targetIndices.length) {

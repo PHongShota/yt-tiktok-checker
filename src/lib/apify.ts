@@ -64,6 +64,19 @@ function cleanTikTokQuery(raw: string): string {
 }
 
 /**
+ * Sinh nhanh biến thể đảo trật tự từ tự nhiên cho tiêu đề câu hỏi tiếng Anh
+ * (VD: "why was vegeta forgiven but sasuke wasn't" -> "why vegeta was forgiven but sasuke wasn't")
+ * vì dân reup rất hay ghi chữ trên video theo trật tự khẳng định này!
+ */
+function buildNaturalOrderVariant(cleanTitle: string): string {
+  const m = cleanTitle.match(/^(why|how)\s+(was|were|is|are)\s+([a-z0-9'’-]+)\s+(.+)$/i);
+  if (m) {
+    return `${m[1]} ${m[3]} ${m[2]} ${m[4]}`.replace(/\s+/g, " ").trim();
+  }
+  return "";
+}
+
+/**
  * Chọn bộ lọc thời gian đúng schema của Apify clockworks/tiktok-scraper (videoSearchDateFilter):
  * "PAST_24_HOURS" | "PAST_WEEK" | "PAST_MONTH" | "LAST_3_MONTHS" | "LAST_6_MONTHS" | "ALL_TIME"
  */
@@ -76,10 +89,10 @@ function pickDynamicDateFilter(youtube: YouTubeMetadata): ApifyVideoSearchDateFi
     }
   }
   if (hours === null) return "PAST_MONTH"; // mặc định 30 ngày nếu không rõ ngày đăng
-  if (hours <= 24 * 7) return "PAST_WEEK"; // 7 ngày gần nhất (an toàn múi giờ cho cả video < 24h)
-  if (hours <= 24 * 30) return "PAST_MONTH"; // 30 ngày gần nhất
-  if (hours <= 24 * 90) return "LAST_3_MONTHS"; // 3 tháng gần nhất
-  if (hours <= 24 * 180) return "LAST_6_MONTHS"; // 6 tháng gần nhất
+  if (hours <= 24 * 8) return "PAST_WEEK"; // 7-8 ngày gần nhất (dung sai múi giờ)
+  if (hours <= 24 * 32) return "PAST_MONTH"; // 30 ngày gần nhất
+  if (hours <= 24 * 92) return "LAST_3_MONTHS"; // 3 tháng gần nhất
+  if (hours <= 24 * 185) return "LAST_6_MONTHS"; // 6 tháng gần nhất
   return "ALL_TIME"; // video cũ > 6 tháng
 }
 
@@ -277,11 +290,17 @@ export async function searchTikTokWithApify(
     throw new Error("Chưa cấu hình APIFY_API_TOKEN. Hãy mở Cài đặt để dán token Apify.");
   }
 
-  // Luôn ưu tiên NGUYÊN VĂN tiêu đề YouTube gốc + biến thể giật tít (chống lệch A/B test title) + từ khóa lõi
+  // Tập trung 4 mũi tìm kiếm sát nhất với cách dân reup đặt chữ trên video (OCR) và caption:
+  // 1. Nguyên văn tiêu đề gốc ("why was vegeta forgiven but sasuke wasn't")
+  // 2. Biến thể đảo trật tự tự nhiên (keywords.layer1[1] hoặc tự sinh: "why vegeta was forgiven but sasuke wasn't")
+  // 3. Biến thể đồng nghĩa / A/B test title (keywords.layer2[0]: "why fans forgave vegeta but hated sasuke")
+  // 4. Cụm thực thể lõi ngắn gọn (keywords.layer3[0]: "vegeta forgiven sasuke")
   const exactOriginalTitle = cleanTikTokQuery(youtube.title) || cleanTikTokQuery(keywords.layer1[0] || "");
-  const altQuery1 = cleanTikTokQuery(keywords.layer2[0] || keywords.layer1[1] || "");
-  const altQuery2 = cleanTikTokQuery(keywords.layer2[1] || keywords.layer1[1] || "");
+  const naturalOrderTitle =
+    cleanTikTokQuery(keywords.layer1[1] || "") || buildNaturalOrderVariant(exactOriginalTitle);
+  const altQuery1 = cleanTikTokQuery(keywords.layer2[0] || "");
   const partQuery = cleanTikTokQuery(keywords.layer3[0] || "");
+  const altQuery2 = cleanTikTokQuery(keywords.layer2[1] || "");
 
   const pushUnique = (list: ApifyQueryEntry[], layer: 1 | 2 | 3 | 4, q: string) => {
     const cleaned = q.trim();
@@ -290,17 +309,21 @@ export async function searchTikTokWithApify(
     list.push({ layer, query: cleaned });
   };
 
-  // Luồng A (Săn Reup Mới): chạy cả tiêu đề gốc, biến thể đồng nghĩa (tóm được cả A/B test title & reup đổi chữ) và cụm Part/lõi
+  // Luồng A (LATEST Reup Hunter): sắp xếp MỚI NHẤT (LATEST) trong cửa sổ ngày đăng -> tóm sạch clip 5-20 tim vừa reup!
   const trackAQueries: ApifyQueryEntry[] = [];
   pushUnique(trackAQueries, 1, exactOriginalTitle);
+  pushUnique(trackAQueries, 1, naturalOrderTitle);
   pushUnique(trackAQueries, 2, altQuery1);
   pushUnique(trackAQueries, 3, partQuery);
 
-  // Luồng B (Top All-time): quét tab Top mặc định để bắt các clip lên Top tìm kiếm (kể cả khi Apify date filter bị giới hạn)
+  // Luồng B (Top Tab All-time, không dùng add-on trả phí): chạy đủ 4 query trên tab Top mặc định của TikTok
   const trackBQueries: ApifyQueryEntry[] = [];
   pushUnique(trackBQueries, 1, exactOriginalTitle);
+  pushUnique(trackBQueries, 1, naturalOrderTitle);
   pushUnique(trackBQueries, 2, altQuery1);
-  if (altQuery2 && trackBQueries.length < 3) {
+  if (partQuery) {
+    pushUnique(trackBQueries, 3, partQuery);
+  } else if (altQuery2) {
     pushUnique(trackBQueries, 2, altQuery2);
   }
 
@@ -322,7 +345,9 @@ export async function searchTikTokWithApify(
     },
   };
 
-  // Chạy song song cả 2 luồng để không tăng thời gian chờ!
+  // Chạy song song cả 2 luồng:
+  // - Luồng A: /video + LATEST + videoSearchDateFilter -> đưa clip reup 10-17 tim mới đăng lên đầu bảng!
+  // - Luồng B: Top tab mặc định ("") -> bắt các clip lên Top tìm kiếm (như Will Haunts / FonggVincenzo) kể cả khi bộ lọc ngày bị giới hạn!
   const tasks: Promise<ApifyTikTokItem[]>[] = [];
   if (runRecentTrack) {
     tasks.push(
@@ -330,9 +355,9 @@ export async function searchTikTokWithApify(
         ...baseOpts,
         searchQueries: trackAQueries.map((q) => q.query),
         searchSection: "/video",
-        videoSearchSorting: "MOST_RELEVANT",
+        videoSearchSorting: "LATEST",
         videoSearchDateFilter: dynamicDateFilter,
-        resultsPerPage: 12,
+        resultsPerPage: 15,
       })
     );
   }
@@ -342,7 +367,7 @@ export async function searchTikTokWithApify(
       ...baseOpts,
       searchQueries: trackBQueries.map((q) => q.query),
       searchSection: "",
-      resultsPerPage: 10,
+      resultsPerPage: 15,
     })
   );
 
@@ -380,8 +405,8 @@ export async function searchTikTokWithApify(
     "TOP_ALLTIME"
   );
 
-  // Tách riêng suất để Luồng A (Reup mới đăng sau YouTube) KHÔNG BAO GIỜ bị Luồng B đè mất!
-  // Đồng thời giới hạn tối đa 2 clip / 1 tác giả (trừ chính chủ) để tránh 1 kênh spam chiếm hết top.
+  // Tách riêng suất để clip ĐĂNG SAU YOUTUBE (từ CẢ Luồng A LATEST lẫn Luồng B Top) luôn lên đầu!
+  // Giới hạn tối đa 2 clip / 1 tác giả (trừ chính chủ) để tránh 1 kênh spam chiếm hết suất.
   const seen = new Set<string>();
   const authorCounts = new Map<string, number>();
   const officialLower = youtube.officialTikTokHandle?.toLowerCase() ?? null;
@@ -406,22 +431,26 @@ export async function searchTikTokWithApify(
     finalCandidates.push(c);
   };
 
-  // 1. Ưu tiên tối đa 20 suất đầu cho Luồng A (Reup mới) — xếp theo rank TRƯỚC để Top #1-#5 của CẢ 3 query đều được giữ!
-  const recentAfterYt = recentParsed
-    .filter((x) => x.candidate.isPostedAfterYouTube !== false)
-    .sort((a, b) => {
-      if (a.rank !== b.rank) return a.rank - b.rank;
-      return a.candidate.matchedLayer - b.candidate.matchedLayer;
-    });
+  // Nhóm 1 (tối đa 24 suất đầu): TẤT CẢ clip chắc chắn đăng SAU YouTube (từ cả Luồng A LATEST lẫn Luồng B Top),
+  // cộng thêm kết quả từ Luồng A nếu không rõ ngày đăng YouTube — xếp theo rank TRƯỚC để Top #1-#6 của cả 4 query đều lọt vào!
+  const postYouTubePool = [
+    ...recentParsed.filter((x) => x.candidate.isPostedAfterYouTube !== false),
+    ...topParsed.filter((x) => x.candidate.isPostedAfterYouTube === true),
+  ].sort((a, b) => {
+    const aStrictAfter = a.candidate.isPostedAfterYouTube === true ? 1 : 0;
+    const bStrictAfter = b.candidate.isPostedAfterYouTube === true ? 1 : 0;
+    if (aStrictAfter !== bStrictAfter) return bStrictAfter - aStrictAfter;
+    if (a.rank !== b.rank) return a.rank - b.rank;
+    return a.candidate.matchedLayer - b.candidate.matchedLayer;
+  });
 
-  for (const item of recentAfterYt) {
+  for (const item of postYouTubePool) {
     if (!canAccept(item.candidate)) continue;
     accept(item.candidate);
-    if (finalCandidates.length >= 20) break;
+    if (finalCandidates.length >= 24) break;
   }
 
-  // 2. Bổ sung thêm các clip từ Luồng B (Top Search toàn thời gian) lên đủ tối đa 30 clip
-  // Ưu tiên clip đăng sau YouTube (nếu có) trước clip cũ
+  // Nhóm 2: Bổ sung thêm các clip từ Luồng B (Top Search toàn thời gian) lên đủ tối đa 35 clip
   const topSorted = topParsed.sort((a, b) => {
     const aAfter = a.candidate.isPostedAfterYouTube === true ? 1 : 0;
     const bAfter = b.candidate.isPostedAfterYouTube === true ? 1 : 0;
@@ -433,7 +462,7 @@ export async function searchTikTokWithApify(
   for (const item of topSorted) {
     if (!canAccept(item.candidate)) continue;
     accept(item.candidate);
-    if (finalCandidates.length >= 30) break;
+    if (finalCandidates.length >= 35) break;
   }
 
   const queriesExecuted =
