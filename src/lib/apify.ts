@@ -4,6 +4,39 @@ import type { KeywordLayers, RawTikTokCandidate, YouTubeMetadata } from "./types
 const CLOCKWORKS_ACTOR_ID = "clockworks~tiktok-scraper";
 const NOVI_ACTOR_ID = "novi~advanced-search-tiktok-api";
 
+// Lưu tạm các token Apify đã hết hạn mức ($5/tháng) trong bộ nhớ (tự hết hạn sau 6 giờ)
+// để các lần quét sau nhảy thẳng sang tài khoản còn tiền mà không mất thời gian gọi lại key đã cạn.
+const EXHAUSTED_TTL_MS = 6 * 60 * 60 * 1000;
+const exhaustedApifyTokens = new Map<string, number>();
+
+export function resetExhaustedApifyTokens(): void {
+  exhaustedApifyTokens.clear();
+}
+
+function isTokenMarkedExhausted(token: string): boolean {
+  const ts = exhaustedApifyTokens.get(token);
+  if (!ts) return false;
+  if (Date.now() - ts > EXHAUSTED_TTL_MS) {
+    exhaustedApifyTokens.delete(token);
+    return false;
+  }
+  return true;
+}
+
+function isApifyQuotaOrAuthError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err ?? "")).toLowerCase();
+  return (
+    msg.includes("hết hạn mức") ||
+    msg.includes("không hợp lệ") ||
+    msg.includes("chưa có quyền") ||
+    msg.includes("http 401") ||
+    msg.includes("http 402") ||
+    msg.includes("http 403") ||
+    msg.includes("402") ||
+    msg.includes("403")
+  );
+}
+
 interface ApifySubtitleLink {
   language?: string;
   downloadLink?: string;
@@ -426,7 +459,7 @@ function parseApifyItems(
  *   + Luồng 2: Biến thể đảo trật tự / đồng nghĩa chống lệch A/B title (hoặc sortType=2 Most Recent nếu không có biến thể).
  * - Chỉ gọi `clockworks/tiktok-scraper` dự phòng khi cả 2 luồng `novi` đều lỗi hoặc trả về 0 clip.
  */
-export async function searchTikTokWithApify(
+async function runApifySearchWithSingleToken(
   apiToken: string,
   keywords: KeywordLayers,
   youtube: YouTubeMetadata
@@ -434,10 +467,6 @@ export async function searchTikTokWithApify(
   candidates: RawTikTokCandidate[];
   queriesExecuted: number;
 }> {
-  if (!apiToken.trim()) {
-    throw new Error("Chưa cấu hình APIFY_API_TOKEN. Hãy mở Cài đặt để dán token Apify.");
-  }
-
   const exactOriginalTitle = cleanTikTokQuery(youtube.title) || cleanTikTokQuery(keywords.layer1[0] || "");
   const naturalOrderTitle =
     cleanTikTokQuery(keywords.layer1[1] || "") || buildNaturalOrderVariant(exactOriginalTitle);
@@ -656,4 +685,71 @@ export async function searchTikTokWithApify(
     candidates: finalCandidates,
     queriesExecuted,
   };
+}
+
+/**
+ * Tự động xoay vòng qua danh sách tối đa 8 tài khoản Apify:
+ * - Bỏ qua ngay các tài khoản đã báo hết hạn mức ($5/tháng) trong phiên hiện tại.
+ * - Khi key đang dùng báo 401/402/403 (hết credit) -> đánh dấu cạn và tự động chuyển ngay sang key tiếp theo!
+ */
+export async function searchTikTokWithApify(
+  apiTokensOrSingle: string | string[],
+  keywords: KeywordLayers,
+  youtube: YouTubeMetadata
+): Promise<{
+  candidates: RawTikTokCandidate[];
+  queriesExecuted: number;
+  usedKeySlot: number;
+  totalKeys: number;
+}> {
+  const rawList = Array.isArray(apiTokensOrSingle) ? apiTokensOrSingle : [apiTokensOrSingle];
+  const tokens: { slot: number; token: string }[] = [];
+  const seen = new Set<string>();
+  rawList.forEach((raw, idx) => {
+    const t = raw.trim();
+    if (!t || seen.has(t)) return;
+    seen.add(t);
+    tokens.push({ slot: idx + 1, token: t });
+  });
+
+  if (tokens.length === 0) {
+    throw new Error("Chưa cấu hình APIFY_API_TOKEN. Hãy mở Cài đặt để dán ít nhất 1 token Apify.");
+  }
+
+  // Ưu tiên các key chưa bị đánh dấu cạn trước; nếu tất cả đều bị đánh dấu cạn thì vẫn thử lại 1 vòng đề phòng vừa reset tháng mới
+  const healthy = tokens.filter((t) => !isTokenMarkedExhausted(t.token));
+  const ordered = healthy.length > 0 ? healthy : tokens;
+
+  let lastError: unknown = null;
+  for (const entry of ordered) {
+    try {
+      const res = await runApifySearchWithSingleToken(entry.token, keywords, youtube);
+      exhaustedApifyTokens.delete(entry.token);
+      return {
+        ...res,
+        usedKeySlot: entry.slot,
+        totalKeys: tokens.length,
+      };
+    } catch (err) {
+      lastError = err;
+      if (isApifyQuotaOrAuthError(err)) {
+        exhaustedApifyTokens.set(entry.token, Date.now());
+        console.warn(
+          `[Apify] Key #${entry.slot}/${tokens.length} hết hạn mức hoặc không hợp lệ -> chuyển sang key tiếp theo...`
+        );
+        continue;
+      }
+      // Nếu lỗi tạm thời mà vẫn còn key khác -> thử tiếp key sau
+      if (ordered.length > 1) {
+        console.warn(`[Apify] Key #${entry.slot}/${tokens.length} lỗi tạm thời -> thử key tiếp theo...`);
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  const lastMsg = lastError instanceof Error ? lastError.message : String(lastError ?? "");
+  throw new Error(
+    `Tất cả ${tokens.length}/${tokens.length} tài khoản Apify đã hết hạn mức miễn phí hoặc lỗi (${lastMsg.slice(0, 140)}).`
+  );
 }

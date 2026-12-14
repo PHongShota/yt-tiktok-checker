@@ -151,7 +151,7 @@ export async function POST(req: Request) {
           const analysis = await analyzeYouTubeVideo(config.geminiApiKey, youtube);
 
           // Bước 3a: Xác định công cụ tìm kiếm khả dụng theo cấu hình thực tế
-          const hasApify = Boolean(config.apifyApiToken);
+          const hasApify = config.apifyApiTokens.length > 0;
           const hasSerper = Boolean(config.serperApiKey);
 
           let effectiveSearchMode: SearchMode = config.searchMode;
@@ -188,12 +188,15 @@ export async function POST(req: Request) {
           if (effectiveSearchMode === "apify") {
             try {
               const apifyRes = await searchTikTokWithApify(
-                config.apifyApiToken,
+                config.apifyApiTokens,
                 analysis.keywords,
                 youtube
               );
               candidates = apifyRes.candidates;
               queriesExecuted = apifyRes.queriesExecuted;
+              if (apifyRes.totalKeys > 1) {
+                fallbackNotice = ` [Apify Key #${apifyRes.usedKeySlot}/${apifyRes.totalKeys}]`;
+              }
             } catch (apifyErr) {
               const apifyMsg = apifyErr instanceof Error ? apifyErr.message : String(apifyErr);
               const isApifyQuota =
@@ -242,7 +245,7 @@ export async function POST(req: Request) {
             }
           } else if (effectiveSearchMode === "apify_serper") {
             const [apifySettled, serperSettled] = await Promise.allSettled([
-              searchTikTokWithApify(config.apifyApiToken, analysis.keywords, youtube),
+              searchTikTokWithApify(config.apifyApiTokens, analysis.keywords, youtube),
               searchTikTokWithSerper(config.serperApiKey, analysis.keywords, youtube, {
                 earlyExit: config.earlyExit,
               }),

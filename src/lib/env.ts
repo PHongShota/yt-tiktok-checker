@@ -4,9 +4,20 @@ import type { AppSettingsInput, AppSettingsPublic, SearchMode } from "./types";
 
 const ENV_LOCAL_PATH = path.join(process.cwd(), ".env.local");
 
+const APIFY_SLOT_KEYS = [
+  "APIFY_API_TOKEN",
+  "APIFY_API_TOKEN_2",
+  "APIFY_API_TOKEN_3",
+  "APIFY_API_TOKEN_4",
+  "APIFY_API_TOKEN_5",
+  "APIFY_API_TOKEN_6",
+  "APIFY_API_TOKEN_7",
+  "APIFY_API_TOKEN_8",
+] as const;
+
 const MANAGED_KEYS = [
   "GEMINI_API_KEY",
-  "APIFY_API_TOKEN",
+  ...APIFY_SLOT_KEYS,
   "SERPER_API_KEY",
   "YOUTUBE_API_KEY",
   "SEARCH_MODE",
@@ -51,9 +62,14 @@ function readEnvLocalMap(): Record<string, string> {
   }
 }
 
+function readApifySlotValues(fileEnv: Record<string, string>): string[] {
+  return APIFY_SLOT_KEYS.map((key) => (fileEnv[key] ?? process.env[key] ?? "").trim());
+}
+
 export function getRuntimeConfig(): {
   geminiApiKey: string;
   apifyApiToken: string;
+  apifyApiTokens: string[];
   serperApiKey: string;
   youtubeApiKey: string;
   searchMode: SearchMode;
@@ -63,7 +79,26 @@ export function getRuntimeConfig(): {
   const fileEnv = readEnvLocalMap();
 
   const geminiApiKey = (fileEnv.GEMINI_API_KEY ?? process.env.GEMINI_API_KEY ?? "").trim();
-  const apifyApiToken = (fileEnv.APIFY_API_TOKEN ?? process.env.APIFY_API_TOKEN ?? "").trim();
+
+  // Gom toàn bộ 8 slot APIFY_API_TOKEN..APIFY_API_TOKEN_8 (cộng thêm APIFY_API_TOKENS nếu user đặt dạng danh sách)
+  const slotValues = readApifySlotValues(fileEnv);
+  const extraListRaw = (fileEnv.APIFY_API_TOKENS ?? process.env.APIFY_API_TOKENS ?? "").trim();
+  const extraTokens = extraListRaw
+    ? extraListRaw
+        .split(/[\r\n,]+/)
+        .map((t) => t.trim())
+        .filter(Boolean)
+    : [];
+
+  const seenTokens = new Set<string>();
+  const apifyApiTokens: string[] = [];
+  for (const t of [...slotValues, ...extraTokens]) {
+    if (!t || seenTokens.has(t)) continue;
+    seenTokens.add(t);
+    apifyApiTokens.push(t);
+  }
+  const apifyApiToken = apifyApiTokens[0] ?? "";
+
   const serperApiKey = (fileEnv.SERPER_API_KEY ?? process.env.SERPER_API_KEY ?? "").trim();
   const youtubeApiKey = (fileEnv.YOUTUBE_API_KEY ?? process.env.YOUTUBE_API_KEY ?? "").trim();
 
@@ -81,6 +116,7 @@ export function getRuntimeConfig(): {
   return {
     geminiApiKey,
     apifyApiToken,
+    apifyApiTokens,
     serperApiKey,
     youtubeApiKey,
     searchMode,
@@ -96,14 +132,24 @@ export function maskSecret(secret: string): string {
 }
 
 export function getPublicSettings(): AppSettingsPublic {
+  const fileEnv = readEnvLocalMap();
   const cfg = getRuntimeConfig();
+  const slotValues = readApifySlotValues(fileEnv);
+  const apifyTokenSlots = slotValues.map((val, idx) => ({
+    slot: idx + 1,
+    hasToken: Boolean(val),
+    masked: maskSecret(val),
+  }));
+
   return {
     hasGeminiKey: Boolean(cfg.geminiApiKey),
     geminiKeyMasked: maskSecret(cfg.geminiApiKey),
     hasSerperKey: Boolean(cfg.serperApiKey),
     serperKeyMasked: maskSecret(cfg.serperApiKey),
-    hasApifyToken: Boolean(cfg.apifyApiToken),
+    hasApifyToken: cfg.apifyApiTokens.length > 0,
     apifyTokenMasked: maskSecret(cfg.apifyApiToken),
+    apifyTokenCount: cfg.apifyApiTokens.length,
+    apifyTokenSlots,
     hasYoutubeApiKey: Boolean(cfg.youtubeApiKey),
     youtubeApiKeyMasked: maskSecret(cfg.youtubeApiKey),
     searchMode: cfg.searchMode,
@@ -131,6 +177,19 @@ export function saveSettingsToEnvLocal(input: AppSettingsInput): AppSettingsPubl
     next.APIFY_API_TOKEN = "";
   } else if (typeof input.apifyApiToken === "string" && input.apifyApiToken.trim().length > 0) {
     next.APIFY_API_TOKEN = input.apifyApiToken.trim();
+  }
+
+  if (Array.isArray(input.apifyTokenSlots)) {
+    for (const item of input.apifyTokenSlots) {
+      const idx = item.slot - 1;
+      if (idx < 0 || idx >= APIFY_SLOT_KEYS.length) continue;
+      const envKey = APIFY_SLOT_KEYS[idx];
+      if (item.clear) {
+        next[envKey] = "";
+      } else if (typeof item.token === "string" && item.token.trim().length > 0) {
+        next[envKey] = item.token.trim();
+      }
+    }
   }
 
   if (input.clearSerperKey) {
