@@ -501,19 +501,19 @@ ${JSON.stringify(candidatesPayload, null, 2)}
       Boolean(ev.isOfficialAccount) ||
       Boolean(officialLower && src.authorHandle?.toLowerCase() === officialLower);
 
-    const isHashtagSuspect =
+    const isFreshRecentSuspect =
       !isOfficial &&
       src.isPostedAfterYouTube !== false &&
       Boolean(src.isRecentReupTrack) &&
       (src.searchRank ?? 99) <= 5 &&
-      isHashtagOnlyOrMinimalCaption(src.title);
+      (isHashtagOnlyOrMinimalCaption(src.title) || !isOlderThanDays(src.createTimeISO, 30));
 
     // Đảm bảo nhất quán bằng code:
     // - Clip cũ đăng TRƯỚC YouTube (và không phải chính chủ) không được vượt quá 65% để nhường top cho reup trực tiếp
     // - Nếu không rõ ngày đăng YouTube (isPostedAfterYouTube === undefined) mà clip TikTok cũ > 90 ngày & không từ luồng recent -> không gán REUP TRỰC TIẾP ảo
-    // - Clip caption toàn hashtag nằm Top #1-#5 luồng Săn Reup Mới -> bắt buộc giữ lại để soi sâu OCR/Audio!
+    // - Clip mới nằm Top #1-#5 luồng Săn Reup Mới (kể cả caption chỉ toàn hashtag hay tóm tắt ngắn 10-20 tim) -> bắt buộc giữ lại để soi sâu OCR/Audio!
     let isLikelyDirectReup =
-      (Boolean(ev.isLikelyDirectReup) || isHashtagSuspect) &&
+      (Boolean(ev.isLikelyDirectReup) || isFreshRecentSuspect) &&
       src.isPostedAfterYouTube !== false &&
       !isOfficial;
 
@@ -527,7 +527,7 @@ ${JSON.stringify(candidatesPayload, null, 2)}
       score = Math.min(score, 64);
     }
 
-    if (isHashtagSuspect) {
+    if (isFreshRecentSuspect) {
       score = Math.max(score, 85);
     } else if (isLikelyDirectReup && score < 85) {
       score = 86;
@@ -550,8 +550,8 @@ ${JSON.stringify(candidatesPayload, null, 2)}
       matchScore: score,
       confidence,
       reason:
-        isHashtagSuspect && score <= 85
-          ? `${ev.reason?.trim() || "Caption chỉ có hashtag"} (Nghi reup in tiêu đề trên video OCR — Top #${src.searchRank} TikTok)`
+        isFreshRecentSuspect && score <= 85
+          ? `${ev.reason?.trim() || "Clip mới đăng khớp top tìm kiếm TikTok"} (Nghi reup mới — Top #${src.searchRank} TikTok)`
           : ev.reason?.trim() || "Có dấu hiệu trùng nội dung.",
       isOfficialAccount: isOfficial,
       isLikelyDirectReup,
