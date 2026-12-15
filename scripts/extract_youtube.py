@@ -612,10 +612,31 @@ def main() -> int:
             return 1
 
         raw_url = sys.argv[1].strip()
+        transcript_only = "--transcript-only" in sys.argv[2:]
         video_id = extract_video_id(raw_url)
         if not video_id:
             print(json.dumps({"error": f"URL YouTube không hợp lệ: {raw_url}"}, ensure_ascii=False))
             return 1
+
+        # Chế độ siêu tốc: Node.js đã lấy xong metadata bằng YOUTUBE_API_KEY, Python chỉ lấy phụ đề nhanh!
+        if transcript_only:
+            segments, lang, source_type = fetch_transcript_via_api(video_id)
+            hook_15s, intro_60s, summary_excerpt, full_transcript = build_transcript_slices(segments)
+            print(
+                json.dumps(
+                    {
+                        "hasTranscript": len(segments) > 0,
+                        "transcriptLanguage": lang,
+                        "transcriptSource": source_type,
+                        "hook15s": hook_15s,
+                        "intro60s": intro_60s,
+                        "summaryExcerpt": summary_excerpt,
+                        "fullTranscript": full_transcript,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return 0
 
         canonical_url = f"https://www.youtube.com/watch?v={video_id}"
 

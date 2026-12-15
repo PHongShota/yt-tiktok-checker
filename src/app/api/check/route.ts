@@ -1,4 +1,8 @@
-import { searchTikTokWithApify } from "@/lib/apify";
+import {
+  searchTikTokWithApify,
+  startApifyExactTitlePrefetch,
+  type ApifyPrefetchResult,
+} from "@/lib/apify";
 import { getCachedCheck, saveCheckResult } from "@/lib/db";
 import { getRuntimeConfig } from "@/lib/env";
 import {
@@ -33,7 +37,7 @@ function mergeCandidates(
       byUrl.set(item.url, item);
     }
   }
-  return Array.from(byUrl.values()).slice(0, 35);
+  return Array.from(byUrl.values()).slice(0, 22);
 }
 
 export async function POST(req: Request) {
@@ -86,7 +90,7 @@ export async function POST(req: Request) {
       let succeeded = 0;
       let failed = 0;
 
-      for (let i = 0; i < parsedItems.length; i++) {
+      const processItem = async (i: number) => {
         const item = parsedItems[i];
         if (!item.videoId || !item.canonicalUrl) {
           failed++;
@@ -97,7 +101,7 @@ export async function POST(req: Request) {
             videoId: null,
             error: `Không nhận diện được link YouTube hợp lệ: "${item.raw}"`,
           });
-          continue;
+          return;
         }
 
         const videoId = item.videoId;
@@ -120,7 +124,7 @@ export async function POST(req: Request) {
                 index: i,
                 result: { ...cached, fromCache: true },
               });
-              continue;
+              return;
             }
           }
 
@@ -130,27 +134,17 @@ export async function POST(req: Request) {
             );
           }
 
-          // Bước 1: Lấy metadata + transcript YouTube (không cần YouTube API key)
+          // Bước 1: Lấy metadata + transcript YouTube (siêu tốc qua Node fetch nếu có YOUTUBE_API_KEY)
           send({
             type: "item_progress",
             index: i,
             videoId,
             step: "youtube",
-            message: "Bước 1/3: Đang trích xuất dữ liệu & transcript YouTube (yt-dlp)...",
+            message: "Bước 1/4: Đang trích xuất dữ liệu & transcript YouTube...",
           });
           const youtube = await extractYouTubeData(videoId);
 
-          // Bước 2: Gemini AI phân tích 4 lớp từ khóa + Đèn Giao Thông
-          send({
-            type: "item_progress",
-            index: i,
-            videoId,
-            step: "gemini_analyze",
-            message: "Bước 2/3: Gemini đang sinh 4 lớp từ khóa lách & chấm Đèn Giao Thông...",
-          });
-          const analysis = await analyzeYouTubeVideo(config.geminiApiKey, youtube);
-
-          // Bước 3a: Xác định công cụ tìm kiếm khả dụng theo cấu hình thực tế
+          // Xác định chế độ tìm kiếm ngay sau Bước 1 để bắn song song Apify Luồng 1 cùng lúc với Gemini!
           const hasApify = config.apifyApiTokens.length > 0;
           const hasSerper = Boolean(config.serperApiKey);
 
@@ -165,11 +159,32 @@ export async function POST(req: Request) {
             effectiveSearchMode = hasApify ? "apify" : "gemini_grounding";
           }
 
+          // Bước 2 + Prefetch Apify Luồng 1 CHẠY SONG SONG! (Giảm 3–5 giây chờ nối đuôi)
+          let prefetchedTrack1Promise: Promise<ApifyPrefetchResult | null> | null = null;
+          if (effectiveSearchMode === "apify" || effectiveSearchMode === "apify_serper") {
+            prefetchedTrack1Promise = startApifyExactTitlePrefetch(
+              config.apifyApiTokens,
+              youtube
+            );
+          }
+
+          send({
+            type: "item_progress",
+            index: i,
+            videoId,
+            step: "gemini_analyze",
+            message:
+              prefetchedTrack1Promise
+                ? "Bước 2/4: Đang chạy song song Gemini phân tích từ khóa + Apify quét TikTok..."
+                : "Bước 2/4: Gemini đang sinh 4 lớp từ khóa lách & chấm Đèn Giao Thông...",
+          });
+          const analysis = await analyzeYouTubeVideo(config.geminiApiKey, youtube);
+
           const searchProgressMsg: Record<SearchMode, string> = {
-            apify: "Bước 3/3: Đang quét trực tiếp bên trong TikTok qua Apify (có thể mất 10–30s)...",
-            apify_serper: "Bước 3/3: Đang quét song song bên trong TikTok (Apify) + Google (Serper)...",
-            serper: "Bước 3/3: Đang quét site:tiktok.com qua Serper.dev (4 lớp từ khóa)...",
-            gemini_grounding: "Bước 3/3: Đang quét site:tiktok.com qua Gemini Google Search Grounding...",
+            apify: "Bước 3/4: Đang hoàn tất quét TikTok qua Apify (2 luồng song song)...",
+            apify_serper: "Bước 3/4: Đang quét song song bên trong TikTok (Apify) + Google (Serper)...",
+            serper: "Bước 3/4: Đang quét site:tiktok.com qua Serper.dev (4 lớp từ khóa)...",
+            gemini_grounding: "Bước 3/4: Đang quét site:tiktok.com qua Gemini Google Search Grounding...",
           };
 
           send({
@@ -190,7 +205,8 @@ export async function POST(req: Request) {
               const apifyRes = await searchTikTokWithApify(
                 config.apifyApiTokens,
                 analysis.keywords,
-                youtube
+                youtube,
+                prefetchedTrack1Promise
               );
               candidates = apifyRes.candidates;
               queriesExecuted = apifyRes.queriesExecuted;
@@ -204,7 +220,6 @@ export async function POST(req: Request) {
               if (!isApifyQuota) {
                 throw apifyErr;
               }
-              // Tự động dự phòng sang Serper (nếu có) hoặc Gemini Grounding khi Apify hết credit miễn phí!
               if (hasSerper) {
                 effectiveSearchMode = "serper";
                 fallbackNotice = " [Apify hết hạn mức — đã tự chuyển sang Serper Google]";
@@ -245,7 +260,12 @@ export async function POST(req: Request) {
             }
           } else if (effectiveSearchMode === "apify_serper") {
             const [apifySettled, serperSettled] = await Promise.allSettled([
-              searchTikTokWithApify(config.apifyApiTokens, analysis.keywords, youtube),
+              searchTikTokWithApify(
+                config.apifyApiTokens,
+                analysis.keywords,
+                youtube,
+                prefetchedTrack1Promise
+              ),
               searchTikTokWithSerper(config.serperApiKey, analysis.keywords, youtube, {
                 earlyExit: config.earlyExit,
               }),
@@ -295,7 +315,7 @@ export async function POST(req: Request) {
               index: i,
               videoId,
               step: "gemini_verify",
-              message: `Đang dùng Gemini đối chiếu ${candidates.length} kết quả TikTok để lọc trùng giả...`,
+              message: `Đang lọc nhanh ${candidates.length} kết quả TikTok bằng Gemini...`,
             });
           }
 
@@ -306,25 +326,25 @@ export async function POST(req: Request) {
             candidates
           );
 
-          // Bước 4: Tự động soi sâu Transcript / Audio / Cover OCR của Top 8 clip TikTok nghi ngờ nhất
-          const videoMatchesCount = verified.matches.filter((m) =>
-            m.url.includes("/video/")
+          // Bước 4: Soi sâu 2 vòng (Vòng 1 OCR ảnh bìa siêu tốc -> Vòng 2 tải audio nếu cần + Early-Stop)
+          const deepEligibleCount = verified.matches.filter(
+            (m) => m.url.includes("/video/") && (m.isPostedAfterYouTube !== false || m.isOfficialAccount)
           ).length;
-          if (videoMatchesCount > 0) {
-            const topCount = Math.min(8, videoMatchesCount);
+          if (deepEligibleCount > 0) {
+            const topCount = Math.min(5, deepEligibleCount);
             send({
               type: "item_progress",
               index: i,
               videoId,
               step: "deep_verify",
-              message: `Bước 4/4: Đang soi sâu Transcript, Audio & chữ trên video của Top ${topCount} clip TikTok nghi ngờ nhất...`,
+              message: `Bước 4/4: Đang soi nhanh OCR ảnh bìa & đối chiếu Top ${topCount} clip TikTok nghi ngờ nhất...`,
             });
             verified = await deepVerifyTopTikTokMatches(
               config.geminiApiKey,
               youtube,
               analysis.summaryVi,
               verified.matches,
-              8
+              5
             );
           }
 
@@ -374,7 +394,21 @@ export async function POST(req: Request) {
             error: msg,
           });
         }
-      }
+      };
+
+      // Chạy song song tối đa 2 video cùng lúc khi dán nhiều link (nhanh gấp 2x, vẫn êm trên RAM 512MB Render Free)
+      const BATCH_CONCURRENCY = 2;
+      let nextIdx = 0;
+      const batchWorkers = Array.from(
+        { length: Math.min(BATCH_CONCURRENCY, parsedItems.length) },
+        async () => {
+          while (nextIdx < parsedItems.length) {
+            const currentIdx = nextIdx++;
+            await processItem(currentIdx);
+          }
+        }
+      );
+      await Promise.all(batchWorkers);
 
       send({
         type: "batch_done",

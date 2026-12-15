@@ -451,27 +451,119 @@ function parseApifyItems(
   return out;
 }
 
+export interface ApifyPrefetchResult {
+  query: string;
+  items: ApifyTikTokItem[];
+  usedToken: string;
+  usedSlot: number;
+  totalKeys: number;
+  error?: unknown;
+}
+
+function normalizeTokenPool(apiTokensOrSingle: string | string[]): { slot: number; token: string }[] {
+  const rawList = Array.isArray(apiTokensOrSingle) ? apiTokensOrSingle : [apiTokensOrSingle];
+  const tokens: { slot: number; token: string }[] = [];
+  const seen = new Set<string>();
+  rawList.forEach((raw, idx) => {
+    const t = raw.trim();
+    if (!t || seen.has(t)) return;
+    seen.add(t);
+    tokens.push({ slot: idx + 1, token: t });
+  });
+  return tokens;
+}
+
 /**
- * Thuật toán Săn Reup Siêu Tiết Kiệm (2 Luồng Tinh Gọn + Fallback Dự Phòng):
- * - Chỉ chạy tối đa 2 luồng `novi/advanced-search-tiktok-api` song song (~$0.012/luồng -> ~$0.024/video,
- *   gói $5 miễn phí quét được ~200 video/tháng thay vì chỉ ~45 video!).
- *   + Luồng 1: Nguyên văn tiêu đề gốc (sortType=0 Relevance + publishTime WEEK/MONTH, limit=30).
- *   + Luồng 2: Biến thể đảo trật tự / đồng nghĩa chống lệch A/B title (hoặc sortType=2 Most Recent nếu không có biến thể).
- * - Chỉ gọi `clockworks/tiktok-scraper` dự phòng khi cả 2 luồng `novi` đều lỗi hoặc trả về 0 clip.
+ * Bắn trước Luồng 1 Apify (nguyên văn tiêu đề gốc) SONG SONG với Bước 2 Gemini phân tích từ khóa
+ * để rút ngắn 3-5 giây chờ nối đuôi!
  */
-async function runApifySearchWithSingleToken(
-  apiToken: string,
-  keywords: KeywordLayers,
+export async function startApifyExactTitlePrefetch(
+  apiTokensOrSingle: string | string[],
   youtube: YouTubeMetadata
+): Promise<ApifyPrefetchResult | null> {
+  const tokens = normalizeTokenPool(apiTokensOrSingle);
+  const exactOriginalTitle = cleanTikTokQuery(youtube.title);
+  if (tokens.length === 0 || !exactOriginalTitle) return null;
+
+  const country = detectProxyCountry(youtube.title);
+  const publishTime = pickNoviPublishTime(youtube);
+  const runRecentFilter = publishTime !== "ALL_TIME";
+
+  const healthy = tokens.filter((t) => !isTokenMarkedExhausted(t.token));
+  const ordered = healthy.length > 0 ? healthy : tokens;
+
+  let lastError: unknown = null;
+  for (const entry of ordered) {
+    try {
+      const items = await runApifyActor(NOVI_ACTOR_ID, entry.token, {
+        keywords: [exactOriginalTitle],
+        limit: 30,
+        isUnlimited: false,
+        region: country,
+        sortType: 0,
+        publishTime: runRecentFilter ? publishTime : "ALL_TIME",
+        includeSearchTerms: true,
+        fetchUserBio: false,
+      });
+      exhaustedApifyTokens.delete(entry.token);
+      return {
+        query: exactOriginalTitle,
+        items,
+        usedToken: entry.token,
+        usedSlot: entry.slot,
+        totalKeys: tokens.length,
+      };
+    } catch (err) {
+      lastError = err;
+      if (isApifyQuotaOrAuthError(err)) {
+        exhaustedApifyTokens.set(entry.token, Date.now());
+        console.warn(
+          `[Apify:prefetch] Key #${entry.slot}/${tokens.length} hết hạn mức hoặc không hợp lệ -> chuyển sang key tiếp theo...`
+        );
+        continue;
+      }
+      if (ordered.length > 1) {
+        continue;
+      }
+      break;
+    }
+  }
+
+  return {
+    query: exactOriginalTitle,
+    items: [],
+    usedToken: "",
+    usedSlot: 0,
+    totalKeys: tokens.length,
+    error: lastError,
+  };
+}
+
+/**
+ * Tự động xoay vòng qua danh sách tối đa 8 tài khoản Apify:
+ * - Chạy Luồng 2 SONG SONG NGAY LẬP TỨC với `prefetchedTrack1Promise` (không chờ Luồng 1 xong mới chạy Luồng 2!)
+ * - Khi key đang dùng báo 401/402/403 (hết credit) -> đánh dấu cạn và tự động chuyển ngay sang key tiếp theo!
+ */
+export async function searchTikTokWithApify(
+  apiTokensOrSingle: string | string[],
+  keywords: KeywordLayers,
+  youtube: YouTubeMetadata,
+  prefetchedTrack1Promise?: Promise<ApifyPrefetchResult | null> | null
 ): Promise<{
   candidates: RawTikTokCandidate[];
   queriesExecuted: number;
+  usedKeySlot: number;
+  totalKeys: number;
 }> {
+  const tokens = normalizeTokenPool(apiTokensOrSingle);
+  if (tokens.length === 0) {
+    throw new Error("Chưa cấu hình APIFY_API_TOKEN. Hãy mở Cài đặt để dán ít nhất 1 token Apify.");
+  }
+
   const exactOriginalTitle = cleanTikTokQuery(youtube.title) || cleanTikTokQuery(keywords.layer1[0] || "");
   const naturalOrderTitle =
     cleanTikTokQuery(keywords.layer1[1] || "") || buildNaturalOrderVariant(exactOriginalTitle);
   const altQuery1 = cleanTikTokQuery(keywords.layer2[0] || "");
-
   const secondaryQuery =
     naturalOrderTitle && naturalOrderTitle.toLowerCase() !== exactOriginalTitle.toLowerCase()
       ? naturalOrderTitle
@@ -479,116 +571,117 @@ async function runApifySearchWithSingleToken(
         ? altQuery1
         : "";
 
+  const country = detectProxyCountry(youtube.title);
+  const publishTime = pickNoviPublishTime(youtube);
+  const runRecentFilter = publishTime !== "ALL_TIME";
+
+  // Helper chạy 1 query Novi có tự động xoay vòng qua 8 key
+  const runSingleNoviWithRotation = async (
+    query: string,
+    sortType: 0 | 2,
+    pubTime: NoviPublishTime
+  ): Promise<ApifyPrefetchResult> => {
+    const healthy = tokens.filter((t) => !isTokenMarkedExhausted(t.token));
+    const ordered = healthy.length > 0 ? healthy : tokens;
+    let lastErr: unknown = null;
+    for (const entry of ordered) {
+      try {
+        const items = await runApifyActor(NOVI_ACTOR_ID, entry.token, {
+          keywords: [query],
+          limit: 30,
+          isUnlimited: false,
+          region: country,
+          sortType,
+          publishTime: pubTime,
+          includeSearchTerms: true,
+          fetchUserBio: false,
+        });
+        exhaustedApifyTokens.delete(entry.token);
+        return {
+          query,
+          items,
+          usedToken: entry.token,
+          usedSlot: entry.slot,
+          totalKeys: tokens.length,
+        };
+      } catch (err) {
+        lastErr = err;
+        if (isApifyQuotaOrAuthError(err)) {
+          exhaustedApifyTokens.set(entry.token, Date.now());
+          console.warn(
+            `[Apify] Key #${entry.slot}/${tokens.length} hết hạn mức hoặc không hợp lệ -> chuyển sang key tiếp theo...`
+          );
+          continue;
+        }
+        if (ordered.length > 1) continue;
+        break;
+      }
+    }
+    return {
+      query,
+      items: [],
+      usedToken: "",
+      usedSlot: 0,
+      totalKeys: tokens.length,
+      error: lastErr,
+    };
+  };
+
+  // Bắn Luồng 1 (tái sử dụng prefetch đang chạy sẵn!) SONG SONG với Luồng 2 ngay lập tức!
+  const track1Promise: Promise<ApifyPrefetchResult | null> =
+    prefetchedTrack1Promise ??
+    (exactOriginalTitle
+      ? runSingleNoviWithRotation(exactOriginalTitle, 0, runRecentFilter ? publishTime : "ALL_TIME")
+      : Promise.resolve(null));
+
+  const track2Promise: Promise<ApifyPrefetchResult | null> = secondaryQuery
+    ? runSingleNoviWithRotation(secondaryQuery, 0, runRecentFilter ? publishTime : "ALL_TIME")
+    : runRecentFilter && exactOriginalTitle
+      ? runSingleNoviWithRotation(exactOriginalTitle, 2, publishTime)
+      : Promise.resolve(null);
+
+  const [t1, t2] = await Promise.all([track1Promise, track2Promise]);
+
   const queryToLayer = new Map<string, 1 | 2 | 3 | 4>();
   if (exactOriginalTitle) queryToLayer.set(exactOriginalTitle.toLowerCase(), 1);
   if (secondaryQuery) {
     queryToLayer.set(secondaryQuery.toLowerCase(), secondaryQuery === naturalOrderTitle ? 1 : 2);
   }
 
-  const country = detectProxyCountry(youtube.title);
-  const publishTime = pickNoviPublishTime(youtube);
-  const runRecentFilter = publishTime !== "ALL_TIME";
-
-  const taskList: {
-    name: string;
-    label: "REUP_RECENT" | "TOP_ALLTIME";
-    query: string;
-    layer: 1 | 2 | 3 | 4;
-    promise: Promise<ApifyTikTokItem[]>;
-  }[] = [
-    {
-      name: "novi_relevance_exact",
-      label: "REUP_RECENT",
-      query: exactOriginalTitle,
-      layer: 1,
-      promise: runApifyActor(NOVI_ACTOR_ID, apiToken, {
-        keywords: [exactOriginalTitle],
-        limit: 30,
-        isUnlimited: false,
-        region: country,
-        sortType: 0,
-        publishTime: runRecentFilter ? publishTime : "ALL_TIME",
-        includeSearchTerms: true,
-        fetchUserBio: false,
-      }),
-    },
-  ];
-
-  if (secondaryQuery) {
-    taskList.push({
-      name: "novi_relevance_alt",
-      label: "REUP_RECENT",
-      query: secondaryQuery,
-      layer: secondaryQuery === naturalOrderTitle ? 1 : 2,
-      promise: runApifyActor(NOVI_ACTOR_ID, apiToken, {
-        keywords: [secondaryQuery],
-        limit: 30,
-        isUnlimited: false,
-        region: country,
-        sortType: 0,
-        publishTime: runRecentFilter ? publishTime : "ALL_TIME",
-        includeSearchTerms: true,
-        fetchUserBio: false,
-      }),
-    });
-  } else if (runRecentFilter) {
-    taskList.push({
-      name: "novi_latest_exact",
-      label: "REUP_RECENT",
-      query: exactOriginalTitle,
-      layer: 1,
-      promise: runApifyActor(NOVI_ACTOR_ID, apiToken, {
-        keywords: [exactOriginalTitle],
-        limit: 30,
-        isUnlimited: false,
-        region: country,
-        sortType: 2,
-        publishTime,
-        includeSearchTerms: true,
-        fetchUserBio: false,
-      }),
-    });
-  }
-
-  const settled = await Promise.allSettled(taskList.map((t) => t.promise));
-
   const recentParsed: { candidate: RawTikTokCandidate; rank: number }[] = [];
   const topParsed: { candidate: RawTikTokCandidate; rank: number }[] = [];
   let succeededTasks = 0;
-  let firstError: unknown = null;
   let queriesExecuted = 0;
+  let usedKeySlot = 1;
+  let firstError: unknown = null;
+  let activeToken = "";
 
-  for (let i = 0; i < settled.length; i++) {
-    const res = settled[i];
-    const meta = taskList[i];
-    if (res.status === "fulfilled") {
+  for (const res of [t1, t2]) {
+    if (!res) continue;
+    if (!res.error) {
       succeededTasks++;
       queriesExecuted++;
+      if (res.usedSlot > 0) usedKeySlot = res.usedSlot;
+      if (res.usedToken) activeToken = res.usedToken;
       const parsed = parseApifyItems(
-        res.value,
+        res.items,
         queryToLayer,
-        meta.query,
+        res.query,
         youtube.uploadDate,
-        meta.label
+        "REUP_RECENT"
       );
-      console.log(`[Apify:${meta.name}] raw=${res.value.length}, parsed=${parsed.length}`);
+      console.log(`[Apify:novi(${res.query.slice(0, 32)})] raw=${res.items.length}, parsed=${parsed.length}`);
       recentParsed.push(...parsed);
-    } else {
-      console.error(`[Apify:${meta.name}] FAILED:`, res.reason);
-      if (!firstError) {
-        firstError = res.reason;
-      }
+    } else if (!firstError) {
+      firstError = res.error;
     }
   }
 
-  // Chỉ gọi clockworks dự phòng nếu Novi trả về 0 clip (và không phải lỗi hết hạn mức 401/402/403)
-  const errStr = firstError instanceof Error ? firstError.message : String(firstError ?? "");
-  const isBillingOrAuthError =
-    errStr.includes("hết hạn mức") || errStr.includes("không hợp lệ") || errStr.includes("chưa có quyền");
-
-  if (recentParsed.length === 0 && !isBillingOrAuthError && exactOriginalTitle) {
+  // Chỉ gọi clockworks dự phòng nếu Novi trả về 0 clip (và không phải do hết hạn mức tất cả key)
+  if (recentParsed.length === 0 && exactOriginalTitle && !(succeededTasks === 0 && isApifyQuotaOrAuthError(firstError))) {
+    const fallbackToken = activeToken || tokens.find((t) => !isTokenMarkedExhausted(t.token))?.token || tokens[0].token;
     try {
-      const cwRaw = await runApifyActor(CLOCKWORKS_ACTOR_ID, apiToken, {
+      const cwRaw = await runApifyActor(CLOCKWORKS_ACTOR_ID, fallbackToken, {
         searchQueries: [exactOriginalTitle],
         searchSection: "",
         resultsPerPage: 12,
@@ -616,10 +709,13 @@ async function runApifySearchWithSingleToken(
   }
 
   if (succeededTasks === 0 && firstError) {
-    throw firstError;
+    const lastMsg = firstError instanceof Error ? firstError.message : String(firstError ?? "");
+    throw new Error(
+      `Tất cả ${tokens.length}/${tokens.length} tài khoản Apify đã hết hạn mức miễn phí hoặc lỗi (${lastMsg.slice(0, 140)}).`
+    );
   }
 
-  // Hợp nhất ứng viên: ƯU TIÊN TUYỆT ĐỐI clip mới đăng sau YouTube / clip trong 30 ngày gần đây!
+  // Hợp nhất tối đa 22 ứng viên sáng giá nhất (ưu tiên tuyệt đối clip đăng sau YouTube / trong 30 ngày)
   const seen = new Set<string>();
   const authorCounts = new Map<string, number>();
   const officialLower = youtube.officialTikTokHandle?.toLowerCase() ?? null;
@@ -644,7 +740,6 @@ async function runApifySearchWithSingleToken(
     finalCandidates.push(c);
   };
 
-  // Nhóm 1 (tối đa 25 suất đầu): Clip chắc chắn đăng SAU YouTube HOẶC mới đăng trong 30 ngày từ luồng Săn Reup Mới!
   const freshPool = [
     ...recentParsed.filter((x) => x.candidate.isPostedAfterYouTube !== false),
     ...topParsed.filter(
@@ -663,11 +758,10 @@ async function runApifySearchWithSingleToken(
   for (const item of freshPool) {
     if (!canAccept(item.candidate)) continue;
     accept(item.candidate);
-    if (finalCandidates.length >= 25) break;
+    if (finalCandidates.length >= 16) break;
   }
 
-  // Nhóm 2: Bổ sung thêm các clip từ Luồng Top lên đủ tối đa 35 clip
-  const topSorted = topParsed.sort((a, b) => {
+  const remainingPool = [...recentParsed, ...topParsed].sort((a, b) => {
     const aAfter = a.candidate.isPostedAfterYouTube === true ? 1 : 0;
     const bAfter = b.candidate.isPostedAfterYouTube === true ? 1 : 0;
     if (aAfter !== bAfter) return bAfter - aAfter;
@@ -675,81 +769,16 @@ async function runApifySearchWithSingleToken(
     return a.candidate.matchedLayer - b.candidate.matchedLayer;
   });
 
-  for (const item of topSorted) {
+  for (const item of remainingPool) {
     if (!canAccept(item.candidate)) continue;
     accept(item.candidate);
-    if (finalCandidates.length >= 35) break;
+    if (finalCandidates.length >= 22) break;
   }
 
   return {
     candidates: finalCandidates,
     queriesExecuted,
+    usedKeySlot,
+    totalKeys: tokens.length,
   };
-}
-
-/**
- * Tự động xoay vòng qua danh sách tối đa 8 tài khoản Apify:
- * - Bỏ qua ngay các tài khoản đã báo hết hạn mức ($5/tháng) trong phiên hiện tại.
- * - Khi key đang dùng báo 401/402/403 (hết credit) -> đánh dấu cạn và tự động chuyển ngay sang key tiếp theo!
- */
-export async function searchTikTokWithApify(
-  apiTokensOrSingle: string | string[],
-  keywords: KeywordLayers,
-  youtube: YouTubeMetadata
-): Promise<{
-  candidates: RawTikTokCandidate[];
-  queriesExecuted: number;
-  usedKeySlot: number;
-  totalKeys: number;
-}> {
-  const rawList = Array.isArray(apiTokensOrSingle) ? apiTokensOrSingle : [apiTokensOrSingle];
-  const tokens: { slot: number; token: string }[] = [];
-  const seen = new Set<string>();
-  rawList.forEach((raw, idx) => {
-    const t = raw.trim();
-    if (!t || seen.has(t)) return;
-    seen.add(t);
-    tokens.push({ slot: idx + 1, token: t });
-  });
-
-  if (tokens.length === 0) {
-    throw new Error("Chưa cấu hình APIFY_API_TOKEN. Hãy mở Cài đặt để dán ít nhất 1 token Apify.");
-  }
-
-  // Ưu tiên các key chưa bị đánh dấu cạn trước; nếu tất cả đều bị đánh dấu cạn thì vẫn thử lại 1 vòng đề phòng vừa reset tháng mới
-  const healthy = tokens.filter((t) => !isTokenMarkedExhausted(t.token));
-  const ordered = healthy.length > 0 ? healthy : tokens;
-
-  let lastError: unknown = null;
-  for (const entry of ordered) {
-    try {
-      const res = await runApifySearchWithSingleToken(entry.token, keywords, youtube);
-      exhaustedApifyTokens.delete(entry.token);
-      return {
-        ...res,
-        usedKeySlot: entry.slot,
-        totalKeys: tokens.length,
-      };
-    } catch (err) {
-      lastError = err;
-      if (isApifyQuotaOrAuthError(err)) {
-        exhaustedApifyTokens.set(entry.token, Date.now());
-        console.warn(
-          `[Apify] Key #${entry.slot}/${tokens.length} hết hạn mức hoặc không hợp lệ -> chuyển sang key tiếp theo...`
-        );
-        continue;
-      }
-      // Nếu lỗi tạm thời mà vẫn còn key khác -> thử tiếp key sau
-      if (ordered.length > 1) {
-        console.warn(`[Apify] Key #${entry.slot}/${tokens.length} lỗi tạm thời -> thử key tiếp theo...`);
-        continue;
-      }
-      throw err;
-    }
-  }
-
-  const lastMsg = lastError instanceof Error ? lastError.message : String(lastError ?? "");
-  throw new Error(
-    `Tất cả ${tokens.length}/${tokens.length} tài khoản Apify đã hết hạn mức miễn phí hoặc lỗi (${lastMsg.slice(0, 140)}).`
-  );
 }

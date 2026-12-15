@@ -386,17 +386,14 @@ export async function verifyTikTokMatches(
 
   const candidatesPayload = candidates.map((c, idx) => ({
     index: idx,
-    url: c.url,
     authorHandle: c.authorHandle,
     authorNickName: c.authorNickName ?? null,
-    title: c.title,
-    snippet: c.snippet,
+    title: c.title.slice(0, 120),
+    snippet: c.snippet.slice(0, 160),
     matchedLayer: c.matchedLayer,
-    queryUsed: c.queryUsed,
-    source: c.source ?? "serper",
     playCount: c.playCount ?? null,
     diggCount: c.diggCount ?? null,
-    createTimeISO: c.createTimeISO ?? null,
+    createTimeISO: c.createTimeISO?.slice(0, 10) ?? null,
     isPostedAfterYouTube: c.isPostedAfterYouTube ?? null,
     isRecentReupTrack: c.isRecentReupTrack ?? false,
     searchRank: c.searchRank ?? null,
@@ -419,7 +416,7 @@ Hãy so sánh Video YouTube gốc với danh sách ứng viên TikTok để:
 - TikTok chính chủ trong mô tả: ${youtube.officialTikTokHandle ?? "Không có"}
 
 [DANH SÁCH KẾT QUẢ TIKTOK TÌM ĐƯỢC]
-${JSON.stringify(candidatesPayload, null, 2)}
+${JSON.stringify(candidatesPayload)}
 
 [QUY TẮC CHẤM ĐIỂM ĐẶC BIỆT CHO KÊNH REUP]
 1. ĐẶC TRỊ KÊNH REUP CẮT PART & REUP GIẤU TIÊU ĐỀ TRÊN VIDEO OCR (isLikelyDirectReup = true, chấm 85–98% HIGH):
@@ -764,8 +761,11 @@ async function deepVerifySingleMatch(
   ai: GoogleGenAI,
   youtube: YouTubeMetadata,
   summaryVi: string,
-  match: VerifiedTikTokMatch
+  match: VerifiedTikTokMatch,
+  options?: { fastOnly?: boolean }
 ): Promise<DeepVerifyResult> {
+  const fastOnly = Boolean(options?.fastOnly);
+
   // Chỉ soi sâu link clip /video/ cụ thể
   if (!match.url.includes("/video/")) {
     return {
@@ -776,15 +776,19 @@ async function deepVerifySingleMatch(
     };
   }
 
-  // Ưu tiên 0: Tận dụng link phụ đề Apify + ảnh bìa coverUrl (nhanh ~0.3s, không phụ thuộc yt-dlp bị chặn trên Render!)
+  // Vòng 1 siêu tốc (~1-2s): Tận dụng link phụ đề Apify + ảnh bìa coverUrl (KHÔNG cần spawn Python/yt-dlp!)
   const [apifySubtitle, coverInline] = await Promise.all([
     fetchApifySubtitleText(match.subtitleUrl),
     fetchCoverImageInlineData(match.coverUrl),
   ]);
 
   let extracted: Awaited<ReturnType<typeof extractTikTokContent>> | null = null;
-  if (!apifySubtitle) {
-    extracted = await extractTikTokContent(match.url);
+  // Nếu ở chế độ fastOnly (Vòng 1): chỉ chạy yt-dlp khi KHÔNG có phụ đề lẫn KHÔNG có ảnh bìa!
+  // Nếu đã có coverInline hoặc apifySubtitle -> bỏ qua yt-dlp ở Vòng 1 để trả kết quả cực nhanh (~1.5s)!
+  if (!apifySubtitle && (!fastOnly || !coverInline)) {
+    if (!fastOnly) {
+      extracted = await extractTikTokContent(match.url);
+    }
   }
 
   const effectiveSubtitle =
@@ -1003,15 +1007,18 @@ Không tải được file âm thanh của clip này, nhưng có ảnh bìa khun
 }
 
 /**
- * Tự động soi sâu Transcript / Audio / Cover OCR cho Top N (mặc định 6) clip TikTok nghi ngờ nhất.
- * Chạy song song tối đa 3 clip cùng lúc để nhanh và an toàn cho gói RAM 512MB.
+ * Soi sâu 2 Vòng "Nhanh trước -> Nặng sau" + Dừng sớm (Early-Stop):
+ * - Bỏ qua clip cũ hơn YouTube (đăng trước YouTube chắc chắn không phải reup trực tiếp).
+ * - Vòng 1 siêu tốc (~1.5s, song song cả Top 5): đọc ảnh bìa OCR (coverUrl) + phụ đề Apify -> tóm ngay đa số reup!
+ * - Early-Stop: Nếu Vòng 1 đã bắt dính >= 1 clip EXACT_REUP -> DỪNG NGAY không tải video .mp4 nặng!
+ * - Vòng 2 (tối đa 2 clip nghi ngờ cao nhất chưa rõ ở Vòng 1): mới tải video/audio nhẹ bằng yt-dlp để nghe giọng.
  */
 export async function deepVerifyTopTikTokMatches(
   apiKey: string,
   youtube: YouTubeMetadata,
   summaryVi: string,
   matches: VerifiedTikTokMatch[],
-  topN = 8
+  topN = 5
 ): Promise<{
   matches: VerifiedTikTokMatch[];
   overallStatus: OverallStatus;
@@ -1031,12 +1038,13 @@ export async function deepVerifyTopTikTokMatches(
   const ai = createClient(apiKey);
   const updated = matches.map((m) => ({ ...m }));
 
-  // Chọn tối đa topN clip /video/ đứng đầu danh sách để soi sâu (tối đa 2 clip / 1 kênh để tránh 1 kênh spam chiếm hết suất soi)
+  // Chọn tối đa topN clip /video/ nghi ngờ nhất (BỎ QUA clip cũ hơn YouTube; tối đa 2 clip / 1 kênh)
   const targetIndices: number[] = [];
   const pickedAuthors = new Map<string, number>();
   for (let i = 0; i < updated.length && targetIndices.length < topN; i++) {
     const item = updated[i];
     if (!item.url.includes("/video/")) continue;
+    if (item.isPostedAfterYouTube === false && !item.isOfficialAccount) continue;
     const authorKey = item.authorHandle?.toLowerCase();
     if (authorKey && !item.isOfficialAccount) {
       const cnt = pickedAuthors.get(authorKey) ?? 0;
@@ -1046,37 +1054,68 @@ export async function deepVerifyTopTikTokMatches(
     targetIndices.push(i);
   }
 
-  // Worker pool concurrency = 4 (2 đợt cho Top 8 clip)
-  const CONCURRENCY = 4;
-  let cursor = 0;
-  const workers = Array.from({ length: Math.min(CONCURRENCY, targetIndices.length) }, async () => {
-    while (cursor < targetIndices.length) {
-      const idx = targetIndices[cursor++];
-      const item = updated[idx];
-      const dv = await deepVerifySingleMatch(ai, youtube, summaryVi, item);
-      item.deepVerify = dv;
-
-      if (dv.verdict === "EXACT_REUP") {
-        item.matchScore = Math.max(92, dv.score);
-        item.confidence = "HIGH";
-        if (!item.isOfficialAccount) item.isLikelyDirectReup = true;
-      } else if (dv.verdict === "SCRIPT_COPY") {
-        item.matchScore = Math.max(78, dv.score);
-        item.confidence = "HIGH";
-        if (!item.isOfficialAccount) item.isLikelyDirectReup = true;
-      } else if (dv.verdict === "SAME_TOPIC_ONLY") {
-        item.matchScore = Math.min(64, Math.max(42, dv.score));
-        item.confidence = "MEDIUM";
-        item.isLikelyDirectReup = false;
-      } else if (dv.verdict === "UNRELATED") {
-        item.matchScore = Math.min(30, dv.score);
-        item.confidence = "LOW";
-        item.isLikelyDirectReup = false;
-      }
+  const applyVerdict = (item: VerifiedTikTokMatch, dv: DeepVerifyResult) => {
+    item.deepVerify = dv;
+    if (dv.verdict === "EXACT_REUP") {
+      item.matchScore = Math.max(92, dv.score);
+      item.confidence = "HIGH";
+      if (!item.isOfficialAccount) item.isLikelyDirectReup = true;
+    } else if (dv.verdict === "SCRIPT_COPY") {
+      item.matchScore = Math.max(78, dv.score);
+      item.confidence = "HIGH";
+      if (!item.isOfficialAccount) item.isLikelyDirectReup = true;
+    } else if (dv.verdict === "SAME_TOPIC_ONLY") {
+      item.matchScore = Math.min(64, Math.max(42, dv.score));
+      item.confidence = "MEDIUM";
+      item.isLikelyDirectReup = false;
+    } else if (dv.verdict === "UNRELATED") {
+      item.matchScore = Math.min(30, dv.score);
+      item.confidence = "LOW";
+      item.isLikelyDirectReup = false;
     }
-  });
+  };
 
-  await Promise.all(workers);
+  // VÒNG 1 SIÊU TỐC (~1.5s): Chạy song song toàn bộ Top 5 chỉ bằng ảnh bìa OCR + phụ đề Apify (0 tải .mp4!)
+  const priorScores = new Map<number, number>();
+  await Promise.all(
+    targetIndices.map(async (idx) => {
+      const item = updated[idx];
+      priorScores.set(idx, item.matchScore);
+      const dv = await deepVerifySingleMatch(ai, youtube, summaryVi, item, { fastOnly: true });
+      applyVerdict(item, dv);
+    })
+  );
+
+  // EARLY-STOP: Nếu Vòng 1 đã bắt dính ít nhất 1 clip EXACT_REUP -> dừng ngay, không tải .mp4 tốn 15-25s nữa!
+  const foundExactInStage1 = targetIndices.some(
+    (idx) => updated[idx].deepVerify?.verdict === "EXACT_REUP"
+  );
+
+  if (!foundExactInStage1) {
+    // VÒNG 2 (Tối đa 2 clip nghi ngờ cao nhất chưa rõ sau Vòng 1): mới tải audio/video nhẹ bằng yt-dlp
+    const stage2Indices = targetIndices
+      .filter((idx) => {
+        const item = updated[idx];
+        const v = item.deepVerify?.verdict;
+        if (v === "EXACT_REUP" || v === "SCRIPT_COPY" || v === "UNRELATED") return false;
+        if (item.deepVerify?.method === "subtitle") return false;
+        const prior = priorScores.get(idx) ?? 0;
+        return v === "FAILED" || prior >= 75 || Boolean(item.isRecentReupTrack);
+      })
+      .slice(0, 2);
+
+    if (stage2Indices.length > 0) {
+      await Promise.all(
+        stage2Indices.map(async (idx) => {
+          const item = updated[idx];
+          const dv = await deepVerifySingleMatch(ai, youtube, summaryVi, item, { fastOnly: false });
+          if (dv.verdict !== "FAILED") {
+            applyVerdict(item, dv);
+          }
+        })
+      );
+    }
+  }
 
   // Chống lỗi các clip CHƯA soi sâu (đứng sau Top N) vẫn giữ nhãn REUP TRỰC TIẾP 88% nổi đè lên các clip đã soi sâu!
   // Nếu chưa qua soi sâu mà cũng không chứng minh được là đăng sau YouTube / luồng recent -> hạ về MEDIUM tham khảo.
