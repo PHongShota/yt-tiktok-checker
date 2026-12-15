@@ -174,6 +174,7 @@ function pickNoviPublishTime(youtube: YouTubeMetadata): NoviPublishTime {
     }
   }
   if (hours === null) return "MONTH"; // mặc định 30 ngày nếu không rõ ngày đăng YouTube
+  if (hours <= 24) return "YESTERDAY"; // Chế độ săn kèo nóng <= 24 giờ (bắt clip vừa đăng 15 phút - 2 giờ, 0-5 tim!)
   if (hours <= 24 * 8) return "WEEK"; // 7-8 ngày gần nhất
   if (hours <= 24 * 32) return "MONTH"; // 30 ngày gần nhất
   if (hours <= 24 * 92) return "THREE_MONTH";
@@ -628,17 +629,24 @@ export async function searchTikTokWithApify(
   };
 
   // Bắn Luồng 1 (tái sử dụng prefetch đang chạy sẵn!) SONG SONG với Luồng 2 ngay lập tức!
+  const isHotVideo24h = publishTime === "YESTERDAY";
   const track1Promise: Promise<ApifyPrefetchResult | null> =
     prefetchedTrack1Promise ??
     (exactOriginalTitle
       ? runSingleNoviWithRotation(exactOriginalTitle, 0, runRecentFilter ? publishTime : "ALL_TIME")
       : Promise.resolve(null));
 
-  const track2Promise: Promise<ApifyPrefetchResult | null> = secondaryQuery
-    ? runSingleNoviWithRotation(secondaryQuery, 0, runRecentFilter ? publishTime : "ALL_TIME")
-    : runRecentFilter && exactOriginalTitle
-      ? runSingleNoviWithRotation(exactOriginalTitle, 2, publishTime)
-      : Promise.resolve(null);
+  // Với kèo nóng <= 24 giờ: Luồng 2 ưu tiên chạy Most Recent (sortType=2) trong 24h gần nhất
+  // để lôi thẳng clip reup mới đăng 15 phút - 2 giờ (dù chỉ 0-5 tim, 10 view) lên vị trí #1!
+  const track2Promise: Promise<ApifyPrefetchResult | null> = isHotVideo24h
+    ? exactOriginalTitle
+      ? runSingleNoviWithRotation(exactOriginalTitle, 2, "YESTERDAY")
+      : Promise.resolve(null)
+    : secondaryQuery
+      ? runSingleNoviWithRotation(secondaryQuery, 0, runRecentFilter ? publishTime : "ALL_TIME")
+      : runRecentFilter && exactOriginalTitle
+        ? runSingleNoviWithRotation(exactOriginalTitle, 2, publishTime)
+        : Promise.resolve(null);
 
   const [t1, t2] = await Promise.all([track1Promise, track2Promise]);
 
