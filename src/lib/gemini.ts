@@ -358,11 +358,33 @@ function isOlderThanDays(isoDate: string | undefined, days: number): boolean {
   return Date.now() - ts > days * 24 * 60 * 60 * 1000;
 }
 
+function isYouTubeVietnameseVideo(youtube: YouTubeMetadata): boolean {
+  if (youtube.transcriptLanguage?.toLowerCase().startsWith("vi")) return true;
+  return /[ăâđêôơưàáạảãầấậẩẫằắặẳẵèéẹẻẽềếệểễìíịỉĩòóọỏõồốộổỗờớợởỡùúụủũừứựửữỳýỵỷỹ]/i.test(
+    youtube.title
+  );
+}
+
+function hasVietnameseOrForeignSubText(text: string | null | undefined): boolean {
+  if (!text) return false;
+  if (/[ăâđêôơưàáạảãầấậẩẫằắặẳẵèéẹẻẽềếệểễìíịỉĩòóọỏõồốộổỗờớợởỡùúụủũừứựửữỳýỵỷỹ]/i.test(text)) {
+    return true;
+  }
+  if (/\b(vietsub|sub\s*vi[eệ]t|thuy[eế]t\s*minh|l[oồ]ng\s*ti[eế]ng|review\s*phim|t[oó]m\s*t[aắ]t\s*phim)\b/i.test(text)) {
+    return true;
+  }
+  if (/[\u0400-\u04FF\u0600-\u06FF\u0E00-\u0E7F\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]/.test(text)) {
+    return true;
+  }
+  return false;
+}
+
 interface BatchCoverOcrEntry {
   index: number;
   ocrText: string;
   reupTemplateMatched: boolean;
   isTalkingHead: boolean;
+  isForeignLanguage: boolean;
   titleOrTopicMatchScore: number;
   visualReason: string;
 }
@@ -421,6 +443,7 @@ async function batchOcrCandidateCovers(
             ocrText: { type: Type.STRING },
             reupTemplateMatched: { type: Type.BOOLEAN },
             isTalkingHead: { type: Type.BOOLEAN },
+            isForeignLanguage: { type: Type.BOOLEAN },
             titleOrTopicMatchScore: { type: Type.INTEGER },
             visualReason: { type: Type.STRING },
           },
@@ -429,6 +452,7 @@ async function batchOcrCandidateCovers(
             "ocrText",
             "reupTemplateMatched",
             "isTalkingHead",
+            "isForeignLanguage",
             "titleOrTopicMatchScore",
             "visualReason",
           ],
@@ -457,12 +481,13 @@ Hãy xem KỸ TỪNG ẢNH BÌA TIKTOK bên dưới (gắn nhãn CANDIDATE #inde
 1. ocrText: Đọc NGUYÊN VĂN toàn bộ chữ to/tiêu đề/Part in trên ảnh (VD: "ADULT CARTOONS THAT SHOULD NOT EXIST | Part 1/5"). Không bịa chữ nếu ảnh không có chữ!
 2. reupTemplateMatched (boolean): TRUE nếu ảnh đúng Form Reup chuẩn (khung dọc 9:16 có nền đen/caro/màu/blur trên-dưới + chữ tiêu đề to ở trên + khung video/ảnh ngang 4:3 hoặc 16:9 ở giữa + hoặc có chữ Part 1/Part 2/Part 1/5).
 3. isTalkingHead (boolean): TRUE nếu là NGƯỜI THẬT quay mặt nói trực tiếp trước camera (vlog, face-cam, reviewer, green-screen bình luận) — KHÔNG tính mặt người/nhân vật nằm trong khung video YouTube bị cắt dán vào giữa form reup!
-4. titleOrTopicMatchScore (0-100):
-   - 90–100: Chữ OCR in trên ảnh khớp TRỰC TIẾP tiêu đề gốc YouTube (hoặc đổi chữ rất sát nghĩa) — ĐẶC BIỆT nếu có thêm "Part 1/2/3/1/5" hoặc đúng Form Reup chuẩn -> BẮT BUỘC chấm 92–99%!
-   - 65–89: Chữ OCR / hình ảnh khớp rõ nhân vật/câu chuyện/show cụ thể của video YouTube gốc.
-   - 0: Nếu isTalkingHead = true (người thật nói trực tiếp) -> bắt buộc 0!
+4. isForeignLanguage (boolean): ${isYouTubeVietnameseVideo(youtube) ? "TRUE nếu video hoàn toàn không phải tiếng Việt." : "QUAN TRỌNG: Video YouTube gốc là TIẾNG ANH -> đặt isForeignLanguage = TRUE nếu trên ảnh bìa hoặc phụ đề in sẵn có CHỮ TIẾNG VIỆT (Vietsub / Sub Việt) hoặc ngôn ngữ khác tiếng Anh (Tây Ban Nha, Bồ Đào Nha, Pháp, Ả Rập, Trung, Nga...)!"}
+5. titleOrTopicMatchScore (0-100):
+   - 90–100: Chữ OCR in trên ảnh khớp TRỰC TIẾP tiêu đề gốc YouTube (hoặc đổi chữ rất sát nghĩa, CÙNG NGÔN NGỮ gốc) — ĐẶC BIỆT nếu có thêm "Part 1/2/3/1/5" hoặc đúng Form Reup chuẩn -> BẮT BUỘC chấm 92–99%!
+   - 65–89: Chữ OCR / hình ảnh khớp rõ nhân vật/câu chuyện/show cụ thể của video YouTube gốc (CÙNG NGÔN NGỮ gốc).
+   - 0: Nếu isTalkingHead = true HOẶC isForeignLanguage = true (VD clip sub Việt khi YouTube gốc là tiếng Anh) -> bắt buộc 0!
    - 0–45: Chữ OCR không liên quan hoặc ảnh hoàn toàn khác chủ đề.
-5. visualReason: 1 câu tiếng Việt ngắn gọn nêu rõ chữ OCR đọc được và lý do có trùng hay không.`);
+6. visualReason: 1 câu tiếng Việt ngắn gọn nêu rõ chữ OCR đọc được và lý do có trùng hay không.`);
 
         for (const item of chunk) {
           parts.push(`--- CANDIDATE #${item.idx} (Caption: ${candidates[item.idx].title.slice(0, 90)}) ---`);
@@ -482,14 +507,21 @@ Hãy xem KỸ TỪNG ẢNH BÌA TIKTOK bên dưới (gắn nhãn CANDIDATE #inde
         );
 
         const parsed = JSON.parse((res.text ?? "").trim()) as { items?: BatchCoverOcrEntry[] };
+        const ytIsVi = isYouTubeVietnameseVideo(youtube);
         for (const entry of parsed.items ?? []) {
           if (typeof entry.index === "number" && chunk.some((c) => c.idx === entry.index)) {
+            const cleanOcr = String(entry.ocrText ?? "").trim().slice(0, 200);
+            const isForeign =
+              Boolean(entry.isForeignLanguage) ||
+              (!ytIsVi && hasVietnameseOrForeignSubText(cleanOcr));
+            const rejected = Boolean(entry.isTalkingHead) || isForeign;
             resultMap.set(entry.index, {
               index: entry.index,
-              ocrText: String(entry.ocrText ?? "").trim().slice(0, 200),
-              reupTemplateMatched: Boolean(entry.reupTemplateMatched) && !Boolean(entry.isTalkingHead),
+              ocrText: cleanOcr,
+              reupTemplateMatched: Boolean(entry.reupTemplateMatched) && !rejected,
               isTalkingHead: Boolean(entry.isTalkingHead),
-              titleOrTopicMatchScore: entry.isTalkingHead
+              isForeignLanguage: isForeign,
+              titleOrTopicMatchScore: rejected
                 ? 0
                 : Math.max(0, Math.min(100, Math.round(Number(entry.titleOrTopicMatchScore) || 0))),
               visualReason: String(entry.visualReason ?? "").trim(),
@@ -673,8 +705,15 @@ ${JSON.stringify(candidatesPayload)}
       Boolean(ev.isOfficialAccount) ||
       Boolean(officialLower && src.authorHandle?.toLowerCase() === officialLower);
 
-    // Nếu Batch Vision OCR xác nhận người thật quay mặt nói trực tiếp -> bỏ qua luôn!
-    if (ocr?.isTalkingHead && !isOfficial) {
+    // Nếu Batch Vision OCR xác nhận người thật quay mặt nói trực tiếp HOẶC khác ngôn ngữ (VD sub Việt khi video gốc tiếng Anh) -> bỏ qua luôn!
+    const ytIsVi = isYouTubeVietnameseVideo(youtube);
+    if (
+      !isOfficial &&
+      (ocr?.isTalkingHead ||
+        ocr?.isForeignLanguage ||
+        (!ytIsVi && hasVietnameseOrForeignSubText(src.title)) ||
+        (!ytIsVi && hasVietnameseOrForeignSubText(ocr?.ocrText)))
+    ) {
       continue;
     }
 
@@ -784,7 +823,7 @@ ${JSON.stringify(candidatesPayload)}
   // Lưới an toàn: nếu Gemini text bỏ sót 1 clip mà Batch Vision OCR ĐÃ BẮT DÍNH chữ tiêu đề trên ảnh bìa -> BẮT BUỘC giữ lại và đẩy lên TOP #1!
   for (const [idx, ocr] of batchOcrMap.entries()) {
     if (evaluatedIndices.has(idx)) continue;
-    if (ocr.isTalkingHead || ocr.titleOrTopicMatchScore < 65) continue;
+    if (ocr.isTalkingHead || ocr.isForeignLanguage || ocr.titleOrTopicMatchScore < 65) continue;
     const src = candidates[idx];
     if (!src || src.isPostedAfterYouTube === false) continue;
     const isExact = ocr.titleOrTopicMatchScore >= 85 || (ocr.reupTemplateMatched && ocr.titleOrTopicMatchScore >= 75);
@@ -1129,17 +1168,21 @@ ${ytScript || "(Video YouTube không có transcript — đối chiếu theo tiê
   4. Thường có nhãn "part 1", "part 2", "part 11", "pt 1"...
 - Đọc nguyên văn toàn bộ chữ in trên khung hình vào trường ocrText (nếu không có chữ trên hình thì để "").
 
+[RULE 3 — KHỚP ĐÚNG NGÔN NGỮ VIDEO GỐC (isForeignLanguage)]
+- ${isYouTubeVietnameseVideo(youtube) ? "Video YouTube gốc là tiếng Việt." : "Video YouTube gốc là 100% TIẾNG ANH -> NẾU clip TikTok có phụ đề tiếng Việt (Vietsub / Sub Việt), chữ tiếng Việt in trên khung hình, giọng thuyết minh tiếng Việt hoặc dịch sang ngôn ngữ khác tiếng Anh (Tây Ban Nha, Bồ Đào Nha, Pháp, Ả Rập...) -> BẮT BUỘC đặt isForeignLanguage = true, verdict = \"UNRELATED\", score = 0 để LOẠI BỎ HOÀN TOÀN!"}
+
 [PHÂN LOẠI — verdict]
 - "TALKING_HEAD_IGNORED" (score = 0, isTalkingHead = true): Người thật quay mặt nói trực tiếp trước camera -> bỏ qua luôn!
-- "EXACT_REUP" (score 85-100): Giọng nói / audio / phụ đề HOẶC chữ OCR in trên khung hình (đặc biệt đúng form reup + banner/Part) trùng trực tiếp với video YouTube gốc / bộ từ khóa 4 lớp / tên nhân vật, kể cả đã cắt ghép, tua tốc độ hay đổi tiêu đề lách.
-- "SCRIPT_COPY" (score 70-84): Tự đọc lại / dịch lại nhưng sao chép sát kịch bản, tên nhân vật, ví dụ và lập luận từ video YouTube gốc (không phải talking-head tự quay).
+- "EXACT_REUP" (score 85-100): Giọng nói / audio / phụ đề HOẶC chữ OCR in trên khung hình (CÙNG NGÔN NGỮ video gốc, đặc biệt đúng form reup + banner/Part) trùng trực tiếp với video YouTube gốc / bộ từ khóa 4 lớp / tên nhân vật, kể cả đã cắt ghép, tua tốc độ hay đổi tiêu đề lách.
+- "SCRIPT_COPY" (score 70-84): Tự đọc lại bằng CÙNG NGÔN NGỮ video gốc và sao chép sát kịch bản, tên nhân vật, ví dụ và lập luận từ video YouTube gốc (KHÔNG phải talking-head tự quay, KHÔNG phải clip sub Việt/dịch ngôn ngữ khác khi YouTube là tiếng Anh).
 - "SAME_TOPIC_ONLY" (score 40-65): Cùng chủ đề / nhân vật chung nhưng nội dung, góc nhìn hoặc cảnh quay khác — không phải cắt từ video YouTube này (hoặc đăng trước YouTube).
-- "UNRELATED" (score 0-35): Nội dung thực tế nghe/nhìn thấy hoàn toàn khác video YouTube gốc.
+- "UNRELATED" (score 0-35): Khác nội dung, hoặc khác ngôn ngữ (isForeignLanguage = true, VD clip sub Việt khi YouTube gốc tiếng Anh).
 
 Trả về JSON gồm:
 - verdict: "EXACT_REUP" | "SCRIPT_COPY" | "SAME_TOPIC_ONLY" | "TALKING_HEAD_IGNORED" | "UNRELATED"
-- score: số nguyên 0-100 (TALKING_HEAD_IGNORED = 0)
+- score: số nguyên 0-100 (TALKING_HEAD_IGNORED hoặc isForeignLanguage = 0)
 - isTalkingHead: boolean
+- isForeignLanguage: boolean
 - reupTemplateMatched: boolean
 - ocrText: nguyên văn chữ OCR đọc được trên hình ảnh TikTok (tối đa 180 ký tự; không thấy chữ để "")
 - matchedQuote: trích dẫn 1 câu thoại nghe được hoặc dòng chữ OCR khớp với YouTube (tối đa 160 ký tự, không khớp để "")
@@ -1155,6 +1198,7 @@ Trả về JSON gồm:
       },
       score: { type: Type.INTEGER },
       isTalkingHead: { type: Type.BOOLEAN },
+      isForeignLanguage: { type: Type.BOOLEAN },
       reupTemplateMatched: { type: Type.BOOLEAN },
       ocrText: { type: Type.STRING },
       matchedQuote: { type: Type.STRING },
@@ -1165,6 +1209,7 @@ Trả về JSON gồm:
       "verdict",
       "score",
       "isTalkingHead",
+      "isForeignLanguage",
       "reupTemplateMatched",
       "ocrText",
       "matchedQuote",
@@ -1177,6 +1222,7 @@ Trả về JSON gồm:
     verdict: DeepVerifyVerdict;
     score: number;
     isTalkingHead: boolean;
+    isForeignLanguage: boolean;
     reupTemplateMatched: boolean;
     ocrText?: string;
     matchedQuote?: string;
@@ -1184,26 +1230,39 @@ Trả về JSON gồm:
     explanation: string;
   };
 
+  const ytIsVi = isYouTubeVietnameseVideo(youtube);
   const normalizeModelOutput = (
     data: DeepModelOutput,
     method: DeepVerifyResult["method"],
     fallbackExcerpt: string | null,
     fallbackExplanation: string
   ): DeepVerifyResult => {
+    const cleanOcr = data.ocrText?.trim() || null;
     const isTalkingHead = Boolean(data.isTalkingHead) || data.verdict === "TALKING_HEAD_IGNORED";
-    const verdict: DeepVerifyVerdict = isTalkingHead ? "TALKING_HEAD_IGNORED" : data.verdict;
+    const isForeign =
+      Boolean(data.isForeignLanguage) ||
+      (!ytIsVi &&
+        (hasVietnameseOrForeignSubText(cleanOcr) ||
+          hasVietnameseOrForeignSubText(effectiveSubtitle)));
+    const verdict: DeepVerifyVerdict = isTalkingHead
+      ? "TALKING_HEAD_IGNORED"
+      : isForeign
+        ? "UNRELATED"
+        : data.verdict;
     const rawScore = Math.max(0, Math.min(100, Math.round(data.score)));
-    const score = isTalkingHead ? 0 : rawScore;
+    const score = isTalkingHead || isForeign ? 0 : rawScore;
     return {
       verdict,
       method,
       score,
       isTalkingHead,
-      reupTemplateMatched: isTalkingHead ? false : Boolean(data.reupTemplateMatched),
-      ocrText: data.ocrText?.trim() || null,
-      matchedQuote: isTalkingHead ? null : data.matchedQuote?.trim() || null,
+      reupTemplateMatched: isTalkingHead || isForeign ? false : Boolean(data.reupTemplateMatched),
+      ocrText: cleanOcr,
+      matchedQuote: isTalkingHead || isForeign ? null : data.matchedQuote?.trim() || null,
       tikTokExcerpt: data.tikTokExcerpt?.trim() || fallbackExcerpt,
-      explanation: data.explanation?.trim() || fallbackExplanation,
+      explanation: isForeign
+        ? `Bỏ qua clip khác ngôn ngữ / có sub Việt (${data.explanation?.trim() || "không khớp ngôn ngữ tiếng Anh của video gốc"}).`
+        : data.explanation?.trim() || fallbackExplanation,
     };
   };
 
@@ -1490,12 +1549,24 @@ export async function deepVerifyTopTikTokMatches(
     }
   }
 
-  // Bỏ qua hẳn các clip người thật quay mặt nói trực tiếp (TALKING_HEAD_IGNORED), giữ các clip còn lại kèm lý do phân tích chi tiết dưới từng video!
+  // Bỏ qua hẳn các clip người thật quay mặt nói trực tiếp (TALKING_HEAD_IGNORED) và clip khác ngôn ngữ/sub Việt (khi YouTube tiếng Anh)
+  const ytIsViFinal = isYouTubeVietnameseVideo(youtube);
   let rejectedTalkingHeadCount = 0;
+  let rejectedForeignLangCount = 0;
   const finalMatches: VerifiedTikTokMatch[] = [];
   for (const m of updated) {
     if (m.deepVerify?.verdict === "TALKING_HEAD_IGNORED" || m.deepVerify?.isTalkingHead) {
       rejectedTalkingHeadCount++;
+      continue;
+    }
+    if (
+      !ytIsViFinal &&
+      !m.isOfficialAccount &&
+      (hasVietnameseOrForeignSubText(m.title) ||
+        hasVietnameseOrForeignSubText(m.deepVerify?.ocrText) ||
+        (m.deepVerify?.verdict === "UNRELATED" && m.deepVerify.score === 0 && /khác ngôn ngữ|sub Việt/i.test(m.deepVerify.explanation)))
+    ) {
+      rejectedForeignLangCount++;
       continue;
     }
     // Hạ nhãn REUP TRỰC TIẾP ảo cho clip ngoài Top N chưa được soi sâu
@@ -1532,10 +1603,10 @@ export async function deepVerifyTopTikTokMatches(
   const exactReups = finalMatches.filter((m) => m.deepVerify?.verdict === "EXACT_REUP").length;
   const scriptCopies = finalMatches.filter((m) => m.deepVerify?.verdict === "SCRIPT_COPY").length;
   const nonUnrelated = finalMatches.filter((m) => m.deepVerify?.verdict !== "UNRELATED");
-  const talkingNote =
-    rejectedTalkingHeadCount > 0
-      ? ` (đã bỏ qua ${rejectedTalkingHeadCount} clip người thật nói trực tiếp)`
-      : "";
+  const skipNotes: string[] = [];
+  if (rejectedTalkingHeadCount > 0) skipNotes.push(`bỏ qua ${rejectedTalkingHeadCount} clip người thật nói trực tiếp`);
+  if (rejectedForeignLangCount > 0) skipNotes.push(`loại ${rejectedForeignLangCount} clip sub Việt/khác ngôn ngữ`);
+  const talkingNote = skipNotes.length > 0 ? ` (${skipNotes.join(", ")})` : "";
 
   let overallStatus: OverallStatus;
   let statusReason: string;

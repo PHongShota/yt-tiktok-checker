@@ -110,7 +110,36 @@ export function buildSerperQueries(
   return plans;
 }
 
-async function runSingleSerperQuery(apiKey: string, query: string): Promise<SerperOrganicItem[]> {
+function isVietnameseTitle(text: string): boolean {
+  return /[ăâđêôơưàáạảãầấậẩẫằắặẳẵèéẹẻẽềếệểễìíịỉĩòóọỏõồốộổỗờớợởỡùúụủũừứựửữỳýỵỷỹ]/i.test(text);
+}
+
+async function resolveGoogleGotoUrl(rawUrl: string): Promise<string> {
+  if (!rawUrl.includes("google.com/goto")) return rawUrl;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3_500);
+  try {
+    const res = await fetch(rawUrl, {
+      method: "GET",
+      redirect: "manual",
+      headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" },
+      signal: controller.signal,
+    });
+    const loc = res.headers.get("location");
+    if (loc && loc.startsWith("http")) return loc;
+    return rawUrl;
+  } catch {
+    return rawUrl;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function runSingleSerperQuery(
+  apiKey: string,
+  query: string,
+  locale: { gl: string; hl: string }
+): Promise<SerperOrganicItem[]> {
   const res = await fetch("https://google.serper.dev/search", {
     method: "POST",
     headers: {
@@ -120,6 +149,8 @@ async function runSingleSerperQuery(apiKey: string, query: string): Promise<Serp
     body: JSON.stringify({
       q: query,
       num: 10,
+      gl: locale.gl,
+      hl: locale.hl,
     }),
   });
 
@@ -177,23 +208,40 @@ export async function searchTikTokWithSerper(
 }> {
   const queryPlans = buildSerperQueries(keywords, youtube);
   const byUrl = new Map<string, RawTikTokCandidate>();
+  const isVi = isVietnameseTitle(youtube.title) || Boolean(youtube.transcriptLanguage?.toLowerCase().startsWith("vi"));
+  const locale = isVi ? { gl: "vn", hl: "vi" } : { gl: "us", hl: "en" };
   let queriesExecuted = 0;
   let earlyExited = false;
 
   for (let i = 0; i < queryPlans.length; i++) {
     const plan = queryPlans[i];
-    const items = await runSingleSerperQuery(apiKey, plan.query);
+    const items = await runSingleSerperQuery(apiKey, plan.query, locale);
     queriesExecuted++;
 
-    for (const item of items) {
-      if (!item.link) continue;
+    // Giải mã song song các link google.com/goto?url=... (chiếm tới 90% kết quả Serper gần đây!) thành link tiktok.com thật!
+    const resolvedItems = await Promise.all(
+      items.map(async (item) => {
+        if (!item.link) return null;
+        const finalLink = item.link.includes("google.com/goto")
+          ? await resolveGoogleGotoUrl(item.link)
+          : item.link;
+        return { ...item, link: finalLink };
+      })
+    );
+
+    for (const item of resolvedItems) {
+      if (!item?.link) continue;
       const normalized = normalizeTikTokUrl(item.link);
       if (!normalized) continue;
+      const itemTitle = (item.title ?? "").trim() || normalized;
+      const itemSnippet = (item.snippet ?? "").trim();
+      // Nếu YouTube gốc tiếng Anh -> bỏ qua kết quả tiếng Việt / vietsub
+      if (!isVi && isVietnameseTitle(`${itemTitle} ${itemSnippet}`)) continue;
       if (!byUrl.has(normalized)) {
         byUrl.set(normalized, {
           url: normalized,
-          title: (item.title ?? "").trim() || normalized,
-          snippet: (item.snippet ?? "").trim(),
+          title: itemTitle,
+          snippet: itemSnippet,
           authorHandle: extractTikTokHandleFromUrl(normalized),
           matchedLayer: plan.layer,
           queryUsed: plan.query,

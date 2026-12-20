@@ -54,6 +54,11 @@ interface ApifyTikTokItem {
   webVideoUrl?: string;
   videoUrl?: string;
   url?: string;
+  videoCover?: string;
+  cover?: string | { url_list?: string[] };
+  coverUrl?: string;
+  originCover?: string;
+  thumbnail?: string;
   playCount?: number;
   views?: number;
   diggCount?: number;
@@ -82,7 +87,11 @@ interface ApifyTikTokItem {
   video?: {
     cover?: string | { url_list?: string[] };
     origin_cover?: string | { url_list?: string[] };
+    originCover?: string | { url_list?: string[] };
     dynamic_cover?: string | { url_list?: string[] };
+    dynamicCover?: string | { url_list?: string[] };
+    ai_dynamic_cover?: string | { url_list?: string[] };
+    reflow_cover?: string | { url_list?: string[] };
     thumbnail?: string;
     url?: string;
   };
@@ -118,8 +127,8 @@ type NoviPublishTime =
   | "YESTERDAY"
   | "WEEK"
   | "MONTH"
-  | "THREE_MONTH"
-  | "SIX_MONTH";
+  | "THREE_MONTHS"
+  | "SIX_MONTHS";
 
 export interface ApifyQueryEntry {
   layer: 1 | 2 | 3 | 4;
@@ -174,12 +183,12 @@ function pickNoviPublishTime(youtube: YouTubeMetadata): NoviPublishTime {
       hours = Math.max(0, (Date.now() - ts) / (1000 * 3600));
     }
   }
-  if (hours === null) return "THREE_MONTH"; // mặc định 3 tháng nếu không rõ ngày đăng YouTube (tránh lọt reup >30 ngày)
+  if (hours === null) return "THREE_MONTHS"; // mặc định 3 tháng nếu không rõ ngày đăng YouTube (tránh lọt reup >30 ngày)
   if (hours <= 24) return "YESTERDAY"; // Chế độ săn kèo nóng <= 24 giờ (bắt clip vừa đăng 15 phút - 2 giờ, 0-5 tim!)
   if (hours <= 24 * 8) return "WEEK"; // 7-8 ngày gần nhất
   if (hours <= 24 * 32) return "MONTH"; // 30 ngày gần nhất
-  if (hours <= 24 * 92) return "THREE_MONTH";
-  if (hours <= 24 * 185) return "SIX_MONTH";
+  if (hours <= 24 * 92) return "THREE_MONTHS";
+  if (hours <= 24 * 185) return "SIX_MONTHS";
   return "ALL_TIME";
 }
 
@@ -204,39 +213,58 @@ function normalizeDateISO(raw: ApifyTikTokItem): string | undefined {
   return undefined;
 }
 
+function pickCoverCandidate(val: unknown): string | null {
+  if (typeof val === "string" && val.startsWith("http")) return val;
+  if (val && typeof val === "object" && "url_list" in val) {
+    const list = (val as { url_list?: unknown[] }).url_list;
+    if (Array.isArray(list)) {
+      const first = list.find((u) => typeof u === "string" && u.startsWith("http"));
+      if (typeof first === "string") return first;
+    }
+  }
+  return null;
+}
+
 function extractCoverUrl(raw: ApifyTikTokItem): string | null {
   const v = raw.video;
-  if (v) {
-    if (typeof v.cover === "string" && v.cover) return v.cover;
-    if (v.cover && typeof v.cover === "object" && Array.isArray(v.cover.url_list) && v.cover.url_list[0]) {
-      return v.cover.url_list[0];
-    }
-    if (typeof v.origin_cover === "string" && v.origin_cover) return v.origin_cover;
-    if (
-      v.origin_cover &&
-      typeof v.origin_cover === "object" &&
-      Array.isArray(v.origin_cover.url_list) &&
-      v.origin_cover.url_list[0]
-    ) {
-      return v.origin_cover.url_list[0];
-    }
-    if (typeof v.dynamic_cover === "string" && v.dynamic_cover) return v.dynamic_cover;
-    if (
-      v.dynamic_cover &&
-      typeof v.dynamic_cover === "object" &&
-      Array.isArray(v.dynamic_cover.url_list) &&
-      v.dynamic_cover.url_list[0]
-    ) {
-      return v.dynamic_cover.url_list[0];
-    }
-    if (typeof v.thumbnail === "string" && v.thumbnail) return v.thumbnail;
+  const candidates: unknown[] = [
+    raw.videoCover,
+    raw.coverUrl,
+    raw.cover,
+    raw.originCover,
+    raw.thumbnail,
+    v?.cover,
+    v?.origin_cover,
+    v?.originCover,
+    v?.dynamic_cover,
+    v?.dynamicCover,
+    v?.ai_dynamic_cover,
+    v?.reflow_cover,
+    v?.thumbnail,
+    raw.videoMeta?.coverUrl,
+    raw.videoMeta?.originalCoverUrl,
+    Array.isArray(raw.covers) ? raw.covers[0] : undefined,
+  ];
+  for (const cand of candidates) {
+    const hit = pickCoverCandidate(cand);
+    if (hit) return hit;
   }
-  return (
-    raw.videoMeta?.coverUrl ||
-    raw.videoMeta?.originalCoverUrl ||
-    (Array.isArray(raw.covers) ? raw.covers[0] : undefined) ||
-    null
-  );
+  return null;
+}
+
+function hasVietnameseOrNonLatinText(text: string): boolean {
+  if (!text) return false;
+  if (/[ăâđêôơưàáạảãầấậẩẫằắặẳẵèéẹẻẽềếệểễìíịỉĩòóọỏõồốộổỗờớợởỡùúụủũừứựửữỳýỵỷỹ]/i.test(text)) {
+    return true;
+  }
+  if (/\b(vietsub|sub\s*vi[eệ]t|thuy[eế]t\s*minh|l[oồ]ng\s*ti[eế]ng|review\s*phim|t[oó]m\s*t[aắ]t\s*phim|ph[aầ]n\s*\d|t[aậ]p\s*\d)\b/i.test(text)) {
+    return true;
+  }
+  // Lọc script không phải Latin (Ả Rập, Nga, Thái, Trung, Nhật, Hàn)
+  if (/[\u0400-\u04FF\u0600-\u06FF\u0E00-\u0E7F\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]/.test(text)) {
+    return true;
+  }
+  return false;
 }
 
 function extractMatchedQuery(raw: ApifyTikTokItem): string {
@@ -688,7 +716,7 @@ export async function searchTikTokWithApify(
     : Promise.resolve(null);
 
   const track4Promise: Promise<ApifyPrefetchResult | null> = track4Query
-    ? runSingleNoviWithRotation(track4Query, 0, effectivePubTime)
+    ? runSingleNoviWithRotation(track4Query, 0, "ALL_TIME")
     : Promise.resolve(null);
 
   const trackResults = await Promise.all([
@@ -730,8 +758,9 @@ export async function searchTikTokWithApify(
         youtube.uploadDate,
         ti === 1 ? "REUP_RECENT" : effectiveTrackLabel
       );
+      const coversCount = parsed.filter((p) => Boolean(p.candidate.coverUrl)).length;
       console.log(
-        `[Apify:novi_T${ti + 1}(${res.query.slice(0, 32)})] raw=${res.items.length}, parsed=${parsed.length}`
+        `[Apify:novi_T${ti + 1}(${res.query.slice(0, 32)})] raw=${res.items.length}, parsed=${parsed.length}, covers=${coversCount}`
       );
       perTrackBuckets.push(parsed);
       allParsed.push(...parsed);
@@ -783,11 +812,16 @@ export async function searchTikTokWithApify(
   const seen = new Set<string>();
   const authorCounts = new Map<string, number>();
   const officialLower = youtube.officialTikTokHandle?.toLowerCase() ?? null;
+  const isYoutubeVietnamese = country === "VN" || Boolean(youtube.transcriptLanguage?.toLowerCase().startsWith("vi"));
   const finalCandidates: RawTikTokCandidate[] = [];
 
   const canAccept = (c: RawTikTokCandidate): boolean => {
     if (seen.has(c.url)) return false;
+    // Nếu video YouTube gốc là tiếng Anh (không phải tiếng Việt) -> lọc thẳng các clip caption tiếng Việt / vietsub / chữ Ả Rập-Trung-Nga để không chiếm slot ứng viên!
     const handleKey = c.authorHandle?.toLowerCase();
+    if (!isYoutubeVietnamese && (!officialLower || handleKey !== officialLower)) {
+      if (hasVietnameseOrNonLatinText(c.title)) return false;
+    }
     if (handleKey && handleKey !== officialLower) {
       const count = authorCounts.get(handleKey) ?? 0;
       if (count >= 2) return false;
