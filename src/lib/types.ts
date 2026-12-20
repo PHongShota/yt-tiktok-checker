@@ -91,6 +91,9 @@ export interface RawTikTokCandidate {
   createTimeISO?: string;
   isPostedAfterYouTube?: boolean;
   isRecentReupTrack?: boolean;
+  searchRank?: number;
+  coverUrl?: string | null;
+  subtitleUrl?: string | null;
   source?: "apify" | "serper" | "gemini_grounding";
 }
 
@@ -106,6 +109,10 @@ export interface VerifiedTikTokMatch {
   isOfficialAccount: boolean;
   isLikelyDirectReup?: boolean;
   isPostedAfterYouTube?: boolean;
+  isRecentReupTrack?: boolean;
+  searchRank?: number;
+  coverUrl?: string | null;
+  subtitleUrl?: string | null;
   deepVerify?: DeepVerifyResult;
   matchedLayer: 1 | 2 | 3 | 4;
   playCount?: number;
@@ -144,6 +151,18 @@ export interface HistorySummaryItem {
   checkedAt: string;
 }
 
+export interface ApifyTokenSlotPublic {
+  slot: number; // 1..8
+  hasToken: boolean;
+  masked: string;
+}
+
+export interface ApifyTokenSlotInput {
+  slot: number; // 1..8
+  token?: string;
+  clear?: boolean;
+}
+
 export interface AppSettingsPublic {
   hasGeminiKey: boolean;
   geminiKeyMasked: string;
@@ -151,6 +170,10 @@ export interface AppSettingsPublic {
   serperKeyMasked: string;
   hasApifyToken: boolean;
   apifyTokenMasked: string;
+  apifyTokenCount: number;
+  apifyTokenSlots: ApifyTokenSlotPublic[];
+  hasYoutubeApiKey: boolean;
+  youtubeApiKeyMasked: string;
   searchMode: SearchMode;
   earlyExit: boolean;
   useCache: boolean;
@@ -162,6 +185,9 @@ export interface AppSettingsInput {
   clearSerperKey?: boolean;
   apifyApiToken?: string;
   clearApifyToken?: boolean;
+  apifyTokenSlots?: ApifyTokenSlotInput[];
+  youtubeApiKey?: string;
+  clearYoutubeApiKey?: boolean;
   searchMode?: SearchMode;
   earlyExit?: boolean;
   useCache?: boolean;
