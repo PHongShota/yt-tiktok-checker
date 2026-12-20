@@ -37,7 +37,7 @@ function mergeCandidates(
       byUrl.set(item.url, item);
     }
   }
-  return Array.from(byUrl.values()).slice(0, 22);
+  return Array.from(byUrl.values()).slice(0, 30);
 }
 
 export async function POST(req: Request) {
@@ -181,8 +181,8 @@ export async function POST(req: Request) {
           const analysis = await analyzeYouTubeVideo(config.geminiApiKey, youtube);
 
           const searchProgressMsg: Record<SearchMode, string> = {
-            apify: "Bước 3/4: Đang hoàn tất quét TikTok qua Apify (2 luồng song song)...",
-            apify_serper: "Bước 3/4: Đang quét song song bên trong TikTok (Apify) + Google (Serper)...",
+            apify: "Bước 3/4: Đang quét TikTok qua Apify (4 luồng song song đủ 4 lớp từ khóa + Mới nhất)...",
+            apify_serper: "Bước 3/4: Đang quét song song bên trong TikTok (Apify 4 luồng) + Google (Serper)...",
             serper: "Bước 3/4: Đang quét site:tiktok.com qua Serper.dev (4 lớp từ khóa)...",
             gemini_grounding: "Bước 3/4: Đang quét site:tiktok.com qua Gemini Google Search Grounding...",
           };
@@ -308,14 +308,14 @@ export async function POST(req: Request) {
             queriesExecuted = groundRes.queriesExecuted;
           }
 
-          // Bước 3b: AI đối chiếu lọc clip trùng tên ngẫu nhiên
+          // Bước 3b: Quét OCR ảnh bìa HÀNG LOẠT (tới 18 clip) + đối chiếu 4 lớp từ khóa & tên nhân vật bằng Gemini Vision!
           if (candidates.length > 0) {
             send({
               type: "item_progress",
               index: i,
               videoId,
               step: "gemini_verify",
-              message: `Đang lọc nhanh ${candidates.length} kết quả TikTok bằng Gemini...`,
+              message: `Đang quét OCR ảnh bìa hàng loạt & đối chiếu ${candidates.length} kết quả TikTok bằng Gemini Vision...`,
             });
           }
 
