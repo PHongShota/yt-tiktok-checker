@@ -1,5 +1,4 @@
 import { NextResponse } from "next/server";
-import { resetExhaustedApifyTokens } from "@/lib/apify";
 import { getPublicSettings, saveSettingsToEnvLocal } from "@/lib/env";
 import type { AppSettingsInput } from "@/lib/types";
 
@@ -20,7 +19,6 @@ export async function POST(req: Request) {
   try {
     const body = (await req.json()) as AppSettingsInput;
     const updated = saveSettingsToEnvLocal(body);
-    resetExhaustedApifyTokens();
     return NextResponse.json(updated);
   } catch (err) {
     const msg = err instanceof Error ? err.message : "Không thể lưu cấu hình vào .env.local.";

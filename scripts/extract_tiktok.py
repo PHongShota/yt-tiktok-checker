@@ -21,7 +21,7 @@ if hasattr(sys.stdout, "reconfigure"):
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8")
 
-MAX_MEDIA_BYTES = 5 * 1024 * 1024  # 5 MB (tải nhanh hơn và an toàn cho RAM 512MB trên Render Free)
+MAX_MEDIA_BYTES = 8 * 1024 * 1024  # 8 MB (an toàn cho RAM 512MB trên Render Free)
 
 
 def parse_vtt_to_text(vtt_content: str) -> str:
@@ -121,8 +121,8 @@ def main() -> int:
     base_opts = {
         "quiet": True,
         "no_warnings": True,
-        "socket_timeout": 10,
-        "retries": 0,
+        "socket_timeout": 15,
+        "retries": 1,
         "noplaylist": True,
     }
 
@@ -157,14 +157,14 @@ def main() -> int:
         )
         return 0
 
-    # Bước 2: Không có phụ đề text -> ưu tiên tải video nén nhỏ nhất (mp4 <= 8MB) để Gemini vừa NGHE lời thoại vừa ĐỌC chữ tiêu đề/Part in trên khung hình!
+    # Bước 2: Không có phụ đề text -> tải file nhỏ nhất (audio-only hoặc video nén <= 8MB) để Gemini nghe trực tiếp
     tmp_dir = tempfile.mkdtemp(prefix="tt_verify_")
     out_tmpl = os.path.join(tmp_dir, "clip.%(ext)s")
 
     dl_opts = {
         **base_opts,
         "noprogress": True,
-        "format": "worst[ext=mp4][filesize<5M]/worst[filesize<5M]/worstaudio[filesize<5M]/worst",
+        "format": "worstaudio[filesize<8M]/worst[filesize<8M]/worstaudio/worst",
         "max_filesize": MAX_MEDIA_BYTES,
         "outtmpl": out_tmpl,
     }

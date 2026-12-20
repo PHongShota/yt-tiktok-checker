@@ -41,18 +41,12 @@ const SEARCH_MODE_OPTIONS: {
   },
 ];
 
-const APIFY_SLOT_COUNT = 8;
-
 export function SettingsModal({ open, settings, onClose, onSaved }: SettingsModalProps) {
   const [geminiApiKey, setGeminiApiKey] = useState("");
-  const [apifyInputs, setApifyInputs] = useState<string[]>(() => Array(APIFY_SLOT_COUNT).fill(""));
-  const [apifyClears, setApifyClears] = useState<boolean[]>(() => Array(APIFY_SLOT_COUNT).fill(false));
-  const [showBulkPaste, setShowBulkPaste] = useState(false);
-  const [bulkApifyText, setBulkApifyText] = useState("");
+  const [apifyApiToken, setApifyApiToken] = useState("");
+  const [clearApifyToken, setClearApifyToken] = useState(false);
   const [serperApiKey, setSerperApiKey] = useState("");
   const [clearSerperKey, setClearSerperKey] = useState(false);
-  const [youtubeApiKey, setYoutubeApiKey] = useState("");
-  const [clearYoutubeApiKey, setClearYoutubeApiKey] = useState(false);
   const [searchMode, setSearchMode] = useState<SearchMode>("apify");
   const [earlyExit, setEarlyExit] = useState(false);
   const [useCache, setUseCache] = useState(true);
@@ -62,14 +56,10 @@ export function SettingsModal({ open, settings, onClose, onSaved }: SettingsModa
   useEffect(() => {
     if (open && settings) {
       setGeminiApiKey("");
-      setApifyInputs(Array(APIFY_SLOT_COUNT).fill(""));
-      setApifyClears(Array(APIFY_SLOT_COUNT).fill(false));
-      setShowBulkPaste(false);
-      setBulkApifyText("");
+      setApifyApiToken("");
+      setClearApifyToken(false);
       setSerperApiKey("");
       setClearSerperKey(false);
-      setYoutubeApiKey("");
-      setClearYoutubeApiKey(false);
       setSearchMode(settings.searchMode);
       setEarlyExit(settings.earlyExit);
       setUseCache(settings.useCache);
@@ -79,54 +69,21 @@ export function SettingsModal({ open, settings, onClose, onSaved }: SettingsModa
 
   if (!open) return null;
 
-  function handleApplyBulkPaste() {
-    const tokens = bulkApifyText
-      .split(/[\r\n,]+/)
-      .map((t) => t.trim())
-      .filter(Boolean)
-      .slice(0, APIFY_SLOT_COUNT);
-    if (tokens.length === 0) return;
-
-    setApifyInputs((prev) => {
-      const next = [...prev];
-      tokens.forEach((tok, idx) => {
-        next[idx] = tok;
-      });
-      return next;
-    });
-    setApifyClears((prev) => {
-      const next = [...prev];
-      tokens.forEach((_, idx) => {
-        next[idx] = false;
-      });
-      return next;
-    });
-    setBulkApifyText("");
-    setShowBulkPaste(false);
-  }
-
   async function handleSave(e: React.FormEvent) {
     e.preventDefault();
     setSaving(true);
     setMessage(null);
 
     try {
-      const apifyTokenSlots = apifyInputs.map((val, idx) => ({
-        slot: idx + 1,
-        token: val.trim() || undefined,
-        clear: apifyClears[idx] || undefined,
-      }));
-
       const res = await fetch("/api/settings", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           geminiApiKey: geminiApiKey.trim() || undefined,
-          apifyTokenSlots,
+          apifyApiToken: apifyApiToken.trim() || undefined,
+          clearApifyToken,
           serperApiKey: serperApiKey.trim() || undefined,
           clearSerperKey,
-          youtubeApiKey: youtubeApiKey.trim() || undefined,
-          clearYoutubeApiKey,
           searchMode,
           earlyExit,
           useCache,
@@ -140,13 +97,11 @@ export function SettingsModal({ open, settings, onClose, onSaved }: SettingsModa
 
       onSaved(data as AppSettingsPublic);
       setGeminiApiKey("");
-      setApifyInputs(Array(APIFY_SLOT_COUNT).fill(""));
-      setApifyClears(Array(APIFY_SLOT_COUNT).fill(false));
+      setApifyApiToken("");
+      setClearApifyToken(false);
       setSerperApiKey("");
       setClearSerperKey(false);
-      setYoutubeApiKey("");
-      setClearYoutubeApiKey(false);
-      setMessage({ type: "ok", text: "Đã lưu vào file .env.local và kích hoạt xoay vòng key ngay!" });
+      setMessage({ type: "ok", text: "Đã lưu vào file .env.local và áp dụng ngay!" });
     } catch (err) {
       setMessage({
         type: "err",
@@ -217,132 +172,63 @@ export function SettingsModal({ open, settings, onClose, onSaved }: SettingsModa
             )}
           </div>
 
-          {/* Apify API Token Pool (8 tài khoản tự động xoay vòng khi hết $5) */}
-          <div className="rounded-xl border border-pink-500/25 bg-zinc-950/60 p-3.5">
-            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2">
-                <label className="text-xs font-semibold uppercase tracking-wider text-zinc-200">
-                  Apify API Tokens <span className="text-pink-400">(Tối đa 8 tài khoản • Tự đổi key khi hết $5)</span>
-                </label>
-                <span className="rounded-full bg-pink-500/15 px-2 py-0.5 text-[10px] font-semibold text-pink-300">
-                  {settings?.apifyTokenCount ?? 0}/8 key đang bật
-                </span>
-              </div>
-              <div className="flex items-center gap-2">
+          {/* Apify API Token (TikTok Direct Search) */}
+          <div>
+            <div className="mb-1.5 flex items-center justify-between">
+              <label className="text-xs font-semibold uppercase tracking-wider text-zinc-300">
+                Apify API Token <span className="text-pink-400">(Quét trực tiếp trong TikTok)</span>
+              </label>
+              <a
+                href="https://console.apify.com/account/integrations"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex items-center gap-1 text-xs text-pink-400 hover:underline"
+              >
+                Lấy token ($5/tháng miễn phí) <ExternalLink className="h-3 w-3" />
+              </a>
+            </div>
+            <div className="flex gap-2">
+              <input
+                type="password"
+                value={apifyApiToken}
+                onChange={(e) => {
+                  setApifyApiToken(e.target.value);
+                  setClearApifyToken(false);
+                }}
+                placeholder={
+                  settings?.hasApifyToken && !clearApifyToken
+                    ? `Đang dùng: ${settings.apifyTokenMasked} (để trống nếu giữ nguyên)`
+                    : "Dán Apify Personal API Token (apify_api_...)"
+                }
+                className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-pink-500 focus:outline-none"
+              />
+              {settings?.hasApifyToken && !clearApifyToken && (
                 <button
                   type="button"
-                  onClick={() => setShowBulkPaste((v) => !v)}
-                  className="rounded-md border border-pink-500/40 bg-pink-500/10 px-2 py-0.5 text-[11px] font-medium text-pink-300 hover:bg-pink-500/20"
+                  onClick={() => {
+                    setApifyApiToken("");
+                    setClearApifyToken(true);
+                  }}
+                  title="Xóa Apify API Token"
+                  className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 text-zinc-400 hover:border-rose-500/60 hover:text-rose-400"
                 >
-                  {showBulkPaste ? "Đóng dán nhanh" : "Dán nhanh 8 key"}
+                  <Trash2 className="h-4 w-4" />
                 </button>
-                <a
-                  href="https://console.apify.com/account/integrations"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="flex items-center gap-1 text-xs text-pink-400 hover:underline"
-                >
-                  Lấy token <ExternalLink className="h-3 w-3" />
-                </a>
-              </div>
+              )}
             </div>
-
-            {showBulkPaste && (
-              <div className="mb-3 space-y-2 rounded-lg border border-pink-500/30 bg-zinc-900 p-2.5">
-                <textarea
-                  rows={4}
-                  value={bulkApifyText}
-                  onChange={(e) => setBulkApifyText(e.target.value)}
-                  placeholder={"Dán danh sách token Apify (mỗi dòng 1 key, tối đa 8 dòng):\napify_api_xxx1\napify_api_xxx2\n..."}
-                  className="w-full rounded-md border border-zinc-700 bg-zinc-950 p-2 font-mono text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-pink-500 focus:outline-none"
-                />
-                <div className="flex justify-end">
-                  <button
-                    type="button"
-                    onClick={handleApplyBulkPaste}
-                    className="rounded-md bg-pink-500 px-3 py-1 text-xs font-semibold text-zinc-950 hover:bg-pink-400"
-                  >
-                    Điền vào 8 ô bên dưới
-                  </button>
-                </div>
-              </div>
+            {clearApifyToken ? (
+              <p className="mt-1 text-xs text-amber-400">
+                Sẽ xóa Apify Token khi bấm Lưu.
+              </p>
+            ) : settings?.hasApifyToken ? (
+              <p className="mt-1 flex items-center gap-1 text-xs text-pink-400">
+                <Check className="h-3 w-3" /> Đã cấu hình ({settings.apifyTokenMasked}) — dùng actor clockworks/tiktok-scraper
+              </p>
+            ) : (
+              <p className="mt-1 text-xs text-zinc-500">
+                Dùng để tìm thẳng bên trong TikTok (bắt được clip mới đăng & clip ghi chữ lên màn hình).
+              </p>
             )}
-
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              {Array.from({ length: APIFY_SLOT_COUNT }, (_, idx) => {
-                const slotNum = idx + 1;
-                const serverSlot = settings?.apifyTokenSlots?.[idx];
-                const hasSaved = Boolean(serverSlot?.hasToken) && !apifyClears[idx];
-                return (
-                  <div key={slotNum} className="space-y-0.5">
-                    <div className="flex items-center gap-1.5">
-                      <span
-                        className={`inline-flex h-6 w-11 shrink-0 items-center justify-center rounded-md text-[11px] font-bold ${
-                          hasSaved || apifyInputs[idx].trim()
-                            ? "bg-pink-500/20 text-pink-300"
-                            : "bg-zinc-800 text-zinc-400"
-                        }`}
-                      >
-                        Key #{slotNum}
-                      </span>
-                      <input
-                        type="password"
-                        value={apifyInputs[idx]}
-                        onChange={(e) => {
-                          const v = e.target.value;
-                          setApifyInputs((prev) => {
-                            const next = [...prev];
-                            next[idx] = v;
-                            return next;
-                          });
-                          setApifyClears((prev) => {
-                            const next = [...prev];
-                            next[idx] = false;
-                            return next;
-                          });
-                        }}
-                        placeholder={
-                          apifyClears[idx]
-                            ? "Sẽ xóa khi bấm Lưu..."
-                            : hasSaved
-                              ? `Đang dùng: ${serverSlot?.masked}`
-                              : `apify_api_... (tài khoản #${slotNum})`
-                        }
-                        className="min-w-0 flex-1 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-pink-500 focus:outline-none"
-                      />
-                      {hasSaved && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setApifyInputs((prev) => {
-                              const next = [...prev];
-                              next[idx] = "";
-                              return next;
-                            });
-                            setApifyClears((prev) => {
-                              const next = [...prev];
-                              next[idx] = true;
-                              return next;
-                            });
-                          }}
-                          title={`Xóa Key #${slotNum}`}
-                          className="rounded-lg border border-zinc-700 bg-zinc-950 p-1.5 text-zinc-400 hover:border-rose-500/60 hover:text-rose-400"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-
-            <p className="mt-2 text-[11px] leading-relaxed text-zinc-400">
-              Khi Key #1 hết hạn mức $5/tháng, hệ thống tự đánh dấu và nhảy thẳng sang Key #2 → #8.
-              Trên Render có thể đặt cố định bằng biến{" "}
-              <code className="rounded bg-zinc-800 px-1 text-zinc-300">APIFY_API_TOKEN</code> và{" "}
-              <code className="rounded bg-zinc-800 px-1 text-zinc-300">APIFY_API_TOKEN_2..8</code> để không bị mất khi server khởi động lại.
-            </p>
           </div>
 
           {/* Serper API Key */}
@@ -398,65 +284,6 @@ export function SettingsModal({ open, settings, onClose, onSaved }: SettingsModa
                 <Check className="h-3 w-3" /> Đã cấu hình ({settings.serperKeyMasked})
               </p>
             ) : null}
-          </div>
-
-          {/* YouTube Data API v3 Key */}
-          <div>
-            <div className="mb-1.5 flex items-center justify-between">
-              <label className="text-xs font-semibold uppercase tracking-wider text-zinc-300">
-                YouTube Data API Key <span className="text-red-400">(Khuyên dùng trên Render)</span>
-              </label>
-              <a
-                href="https://console.cloud.google.com/apis/library/youtube.googleapis.com"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="flex items-center gap-1 text-xs text-red-400 hover:underline"
-              >
-                Miễn phí 10.000 lượt/ngày <ExternalLink className="h-3 w-3" />
-              </a>
-            </div>
-            <div className="flex gap-2">
-              <input
-                type="password"
-                value={youtubeApiKey}
-                onChange={(e) => {
-                  setYoutubeApiKey(e.target.value);
-                  setClearYoutubeApiKey(false);
-                }}
-                placeholder={
-                  settings?.hasYoutubeApiKey && !clearYoutubeApiKey
-                    ? `Đang dùng: ${settings.youtubeApiKeyMasked} (để trống nếu giữ nguyên)`
-                    : "Dán YouTube Data API v3 Key (AIza...)"
-                }
-                className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-red-500 focus:outline-none"
-              />
-              {settings?.hasYoutubeApiKey && !clearYoutubeApiKey && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setYoutubeApiKey("");
-                    setClearYoutubeApiKey(true);
-                  }}
-                  title="Xóa YouTube API Key"
-                  className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 text-zinc-400 hover:border-rose-500/60 hover:text-rose-400"
-                >
-                  <Trash2 className="h-4 w-4" />
-                </button>
-              )}
-            </div>
-            {clearYoutubeApiKey ? (
-              <p className="mt-1 text-xs text-amber-400">
-                Sẽ xóa YouTube API Key khi bấm Lưu.
-              </p>
-            ) : settings?.hasYoutubeApiKey ? (
-              <p className="mt-1 flex items-center gap-1 text-xs text-red-400">
-                <Check className="h-3 w-3" /> Đã cấu hình ({settings.youtubeApiKeyMasked}) — luôn lấy đủ ngày đăng & lượt xem trên Cloud
-              </p>
-            ) : (
-              <p className="mt-1 text-xs text-zinc-500">
-                Giúp lấy chuẩn 100% ngày đăng, lượt xem & mô tả YouTube khi chạy trên Render (cũng có thể đặt ở biến môi trường YOUTUBE_API_KEY).
-              </p>
-            )}
           </div>
 
           {/* Search Mode */}

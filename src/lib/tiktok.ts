@@ -58,7 +58,7 @@ export async function extractTikTokContent(url: string): Promise<ExtractedTikTok
 
   try {
     const { stdout } = await execFileAsync(pythonBin, [scriptPath, url], {
-      timeout: 20_000,
+      timeout: 35_000,
       maxBuffer: 2 * 1024 * 1024,
       env: {
         ...process.env,

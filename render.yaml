@@ -11,23 +11,7 @@ services:
         sync: false
       - key: APIFY_API_TOKEN
         sync: false
-      - key: APIFY_API_TOKEN_2
-        sync: false
-      - key: APIFY_API_TOKEN_3
-        sync: false
-      - key: APIFY_API_TOKEN_4
-        sync: false
-      - key: APIFY_API_TOKEN_5
-        sync: false
-      - key: APIFY_API_TOKEN_6
-        sync: false
-      - key: APIFY_API_TOKEN_7
-        sync: false
-      - key: APIFY_API_TOKEN_8
-        sync: false
       - key: SERPER_API_KEY
-        sync: false
-      - key: YOUTUBE_API_KEY
         sync: false
       - key: SEARCH_MODE
         value: apify
