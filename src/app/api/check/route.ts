@@ -8,6 +8,7 @@ import { getRuntimeConfig } from "@/lib/env";
 import {
   analyzeYouTubeVideo,
   deepVerifyTopTikTokMatches,
+  MIN_RECOGNITION_SCORE,
   searchTikTokWithGeminiGrounding,
   verifyTikTokMatches,
 } from "@/lib/gemini";
@@ -319,16 +320,25 @@ export async function POST(req: Request) {
             });
           }
 
-          let verified = await verifyTikTokMatches(
+          const initialVerified = await verifyTikTokMatches(
             config.geminiApiKey,
             youtube,
             analysis.summaryVi,
-            candidates
+            candidates,
+            analysis.keywords.characters ?? []
           );
+          let verified: {
+            matches: typeof initialVerified.matches;
+            overallStatus: typeof initialVerified.overallStatus;
+            statusReason: string;
+          } = initialVerified;
 
-          // Bước 4: Soi sâu 2 vòng (Vòng 1 OCR ảnh bìa siêu tốc -> Vòng 2 tải audio nếu cần + Early-Stop)
+          // Bước 4: CHỈ soi sâu OCR ảnh bìa & đối chiếu cho clip đạt độ nhận diện >= 60% (tiết kiệm token!)
           const deepEligibleCount = verified.matches.filter(
-            (m) => m.url.includes("/video/") && (m.isPostedAfterYouTube !== false || m.isOfficialAccount)
+            (m) =>
+              m.url.includes("/video/") &&
+              (m.matchScore >= MIN_RECOGNITION_SCORE || m.isOfficialAccount) &&
+              (m.isPostedAfterYouTube !== false || m.isOfficialAccount)
           ).length;
           if (deepEligibleCount > 0) {
             const topCount = Math.min(5, deepEligibleCount);
@@ -337,15 +347,27 @@ export async function POST(req: Request) {
               index: i,
               videoId,
               step: "deep_verify",
-              message: `Bước 4/4: Đang soi nhanh OCR ảnh bìa & đối chiếu Top ${topCount} clip TikTok nghi ngờ nhất...`,
+              message: `Bước 4/4: Đang quét OCR ảnh bìa (lọc form reup & loại người thật nói trực tiếp) cho Top ${topCount} clip ≥${MIN_RECOGNITION_SCORE}%...`,
             });
             verified = await deepVerifyTopTikTokMatches(
               config.geminiApiKey,
               youtube,
               analysis.summaryVi,
               verified.matches,
-              5
+              5,
+              {
+                characters: analysis.keywords.characters ?? [],
+                priorSkippedBelow60: initialVerified.skippedBelowThresholdCount,
+              }
             );
+          } else if (candidates.length > 0) {
+            send({
+              type: "item_progress",
+              index: i,
+              videoId,
+              step: "deep_verify",
+              message: `Độ nhận diện đều dưới ${MIN_RECOGNITION_SCORE}% — bỏ qua soi sâu OCR/Audio để tiết kiệm token.`,
+            });
           }
 
           // Lưu SQLite

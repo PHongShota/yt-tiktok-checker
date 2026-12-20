@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { Check, Copy, ExternalLink, Layers } from "lucide-react";
+import { Check, Copy, ExternalLink, Layers, Users } from "lucide-react";
 import type { KeywordLayers } from "@/lib/types";
 
 interface KeywordLayersPanelProps {
@@ -9,7 +9,7 @@ interface KeywordLayersPanelProps {
 }
 
 const LAYER_META: {
-  key: keyof KeywordLayers;
+  key: "layer1" | "layer2" | "layer3" | "layer4";
   badge: string;
   title: string;
   accent: string;
@@ -23,13 +23,13 @@ const LAYER_META: {
   {
     key: "layer2",
     badge: "Lớp 2",
-    title: "Biến tấu đồng nghĩa / Giật tít lách",
+    title: "Biến tấu giật tít (kèm tên nhân vật)",
     accent: "border-violet-500/30 bg-violet-500/10 text-violet-300",
   },
   {
     key: "layer3",
     badge: "Lớp 3",
-    title: "Từ khóa lõi + Part 1 / Part 2",
+    title: "Tên nhân vật + Từ khóa lõi / Part 1-2",
     accent: "border-amber-500/30 bg-amber-500/10 text-amber-300",
   },
   {
@@ -64,6 +64,28 @@ export function KeywordLayersPanel({ keywords }: KeywordLayersPanelProps) {
           Bấm nút bên phải để mở tìm kiếm trực tiếp trên TikTok
         </span>
       </div>
+
+      {Array.isArray(keywords.characters) && keywords.characters.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-pink-500/25 bg-pink-500/5 px-3 py-2">
+          <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-pink-300">
+            <Users className="h-3.5 w-3.5" />
+            Nhân vật / Thực thể chính:
+          </span>
+          {keywords.characters.map((ch, idx) => (
+            <a
+              key={`${ch}-${idx}`}
+              href={`https://www.tiktok.com/search?q=${encodeURIComponent(ch)}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              title={`Tìm "${ch}" trên TikTok`}
+              className="inline-flex items-center gap-1 rounded-full border border-pink-500/30 bg-zinc-900/90 px-2.5 py-0.5 text-[11px] font-medium text-pink-100 transition hover:border-pink-400 hover:bg-pink-500/20"
+            >
+              {ch}
+              <ExternalLink className="h-2.5 w-2.5 opacity-70" />
+            </a>
+          ))}
+        </div>
+      )}
 
       <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-2">
         {LAYER_META.map((meta) => {

@@ -87,7 +87,7 @@ export function buildSerperQueries(
     pushPlan(2, `site:tiktok.com ${l2Terms[0]}`);
   }
 
-  // Lớp 3: Từ khóa lõi + part 1 / pt 1 / part 2
+  // Lớp 3: Tên nhân vật + hành động cốt lõi (không ép part 1) & biến thể part 1 / pt 1 / part 2
   const l3Terms = keywords.layer3.map(sanitizeQueryTerm).filter(Boolean);
   if (l3Terms[0]) {
     const baseWithoutPart = l3Terms[0]
@@ -95,6 +95,7 @@ export function buildSerperQueries(
       .replace(/\s+/g, " ")
       .trim();
     const core = baseWithoutPart || l3Terms[0];
+    pushPlan(3, `site:tiktok.com ${core}`);
     pushPlan(3, `site:tiktok.com ${core} ("part 1" OR "pt 1" OR "part 2")`);
   }
 

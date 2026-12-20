@@ -82,6 +82,7 @@ interface ApifyTikTokItem {
   video?: {
     cover?: string | { url_list?: string[] };
     origin_cover?: string | { url_list?: string[] };
+    dynamic_cover?: string | { url_list?: string[] };
     thumbnail?: string;
     url?: string;
   };
@@ -218,6 +219,15 @@ function extractCoverUrl(raw: ApifyTikTokItem): string | null {
       v.origin_cover.url_list[0]
     ) {
       return v.origin_cover.url_list[0];
+    }
+    if (typeof v.dynamic_cover === "string" && v.dynamic_cover) return v.dynamic_cover;
+    if (
+      v.dynamic_cover &&
+      typeof v.dynamic_cover === "object" &&
+      Array.isArray(v.dynamic_cover.url_list) &&
+      v.dynamic_cover.url_list[0]
+    ) {
+      return v.dynamic_cover.url_list[0];
     }
     if (typeof v.thumbnail === "string" && v.thumbnail) return v.thumbnail;
   }
@@ -564,13 +574,19 @@ export async function searchTikTokWithApify(
   const exactOriginalTitle = cleanTikTokQuery(youtube.title) || cleanTikTokQuery(keywords.layer1[0] || "");
   const naturalOrderTitle =
     cleanTikTokQuery(keywords.layer1[1] || "") || buildNaturalOrderVariant(exactOriginalTitle);
+  const characterQuery = cleanTikTokQuery(keywords.layer3[0] || "");
   const altQuery1 = cleanTikTokQuery(keywords.layer2[0] || "");
+  // Ưu tiên từ khóa chứa tên nhân vật (Lớp 3) hoặc biến thể giật tít (Lớp 2) nếu khác tiêu đề gốc để săn reup cắt theo nhân vật!
   const secondaryQuery =
-    naturalOrderTitle && naturalOrderTitle.toLowerCase() !== exactOriginalTitle.toLowerCase()
-      ? naturalOrderTitle
+    characterQuery && characterQuery.toLowerCase() !== exactOriginalTitle.toLowerCase()
+      ? characterQuery
       : altQuery1 && altQuery1.toLowerCase() !== exactOriginalTitle.toLowerCase()
         ? altQuery1
-        : "";
+        : naturalOrderTitle && naturalOrderTitle.toLowerCase() !== exactOriginalTitle.toLowerCase()
+          ? naturalOrderTitle
+          : "";
+  const secondaryLayer: 1 | 2 | 3 =
+    secondaryQuery === characterQuery ? 3 : secondaryQuery === altQuery1 ? 2 : 1;
 
   const country = detectProxyCountry(youtube.title);
   const publishTime = pickNoviPublishTime(youtube);
@@ -653,7 +669,7 @@ export async function searchTikTokWithApify(
   const queryToLayer = new Map<string, 1 | 2 | 3 | 4>();
   if (exactOriginalTitle) queryToLayer.set(exactOriginalTitle.toLowerCase(), 1);
   if (secondaryQuery) {
-    queryToLayer.set(secondaryQuery.toLowerCase(), secondaryQuery === naturalOrderTitle ? 1 : 2);
+    queryToLayer.set(secondaryQuery.toLowerCase(), secondaryLayer);
   }
 
   const recentParsed: { candidate: RawTikTokCandidate; rank: number }[] = [];
@@ -663,6 +679,10 @@ export async function searchTikTokWithApify(
   let usedKeySlot = 1;
   let firstError: unknown = null;
   let activeToken = "";
+
+  const effectiveTrackLabel: "REUP_RECENT" | "TOP_ALLTIME" = runRecentFilter
+    ? "REUP_RECENT"
+    : "TOP_ALLTIME";
 
   for (const res of [t1, t2]) {
     if (!res) continue;
@@ -676,17 +696,46 @@ export async function searchTikTokWithApify(
         queryToLayer,
         res.query,
         youtube.uploadDate,
-        "REUP_RECENT"
+        effectiveTrackLabel
       );
       console.log(`[Apify:novi(${res.query.slice(0, 32)})] raw=${res.items.length}, parsed=${parsed.length}`);
-      recentParsed.push(...parsed);
+      if (effectiveTrackLabel === "REUP_RECENT") {
+        recentParsed.push(...parsed);
+      } else {
+        topParsed.push(...parsed);
+      }
     } else if (!firstError) {
       firstError = res.error;
     }
   }
 
+  // Nếu là video nóng <= 24h (Luồng 2 chạy sortType=2 cùng tiêu đề gốc) mà kết quả ít (< 5 clip) VÀ có từ khóa tên nhân vật (Lớp 3) -> bắn thêm 1 truy vấn tên nhân vật!
+  if (
+    isHotVideo24h &&
+    recentParsed.length < 5 &&
+    secondaryQuery &&
+    !(succeededTasks === 0 && isApifyQuotaOrAuthError(firstError))
+  ) {
+    const charRes = await runSingleNoviWithRotation(secondaryQuery, 0, "YESTERDAY");
+    if (!charRes.error) {
+      succeededTasks++;
+      queriesExecuted++;
+      if (charRes.usedSlot > 0) usedKeySlot = charRes.usedSlot;
+      if (charRes.usedToken) activeToken = charRes.usedToken;
+      const parsed = parseApifyItems(
+        charRes.items,
+        queryToLayer,
+        charRes.query,
+        youtube.uploadDate,
+        "REUP_RECENT"
+      );
+      console.log(`[Apify:novi_char(${charRes.query.slice(0, 32)})] raw=${charRes.items.length}, parsed=${parsed.length}`);
+      recentParsed.push(...parsed);
+    }
+  }
+
   // Chỉ gọi clockworks dự phòng nếu Novi trả về 0 clip (và không phải do hết hạn mức tất cả key)
-  if (recentParsed.length === 0 && exactOriginalTitle && !(succeededTasks === 0 && isApifyQuotaOrAuthError(firstError))) {
+  if (recentParsed.length === 0 && topParsed.length === 0 && exactOriginalTitle && !(succeededTasks === 0 && isApifyQuotaOrAuthError(firstError))) {
     const fallbackToken = activeToken || tokens.find((t) => !isTokenMarkedExhausted(t.token))?.token || tokens[0].token;
     try {
       const cwRaw = await runApifyActor(CLOCKWORKS_ACTOR_ID, fallbackToken, {
