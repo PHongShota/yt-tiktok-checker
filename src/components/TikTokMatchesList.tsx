@@ -38,7 +38,7 @@ export function TikTokMatchesList({ matches, rawCandidateCount }: TikTokMatchesL
         </p>
         <p className="mt-0.5 text-xs text-zinc-500">
           {rawCandidateCount > 0
-            ? `Đã quét ${rawCandidateCount} link TikTok nhưng không có clip nào đạt ngưỡng nhận diện ≥60% (đã lọc bỏ clip <60% và người thật nói trực tiếp để tiết kiệm token & chống kết quả ảo).`
+            ? `Đã quét ${rawCandidateCount} link TikTok nhưng không thấy clip nào trùng nội dung (đã tự bỏ qua clip người thật nói trực tiếp). Bạn vẫn có thể bấm "Check nóng trên TikTok" ở bảng từ khóa bên dưới.`
             : "Chưa tìm thấy clip TikTok nào khớp 4 lớp từ khóa (kèm tên nhân vật). Hãy kiểm tra nhanh bằng nút 'Check nóng trên TikTok' bên dưới."}
         </p>
       </div>
@@ -53,7 +53,7 @@ export function TikTokMatchesList({ matches, rawCandidateCount }: TikTokMatchesL
           Clip TikTok tìm thấy ({matches.length})
         </h4>
         <span className="text-[11px] text-zinc-500">
-          Chỉ giữ kết quả xác minh ≥60% (đã bỏ qua &lt;60% &amp; người thật nói trực tiếp)
+          Đã đối chiếu OCR hình ảnh &amp; nghe Audio TikTok (bỏ qua người thật nói trực tiếp)
         </span>
       </div>
 
