@@ -87,7 +87,7 @@ export function buildSerperQueries(
     pushPlan(2, `site:tiktok.com ${l2Terms[0]}`);
   }
 
-  // Lớp 3: Tên nhân vật + hành động cốt lõi (không ép part 1) & biến thể part 1 / pt 1 / part 2
+  // Lớp 3: Từ khóa lõi + part 1 / pt 1 / part 2
   const l3Terms = keywords.layer3.map(sanitizeQueryTerm).filter(Boolean);
   if (l3Terms[0]) {
     const baseWithoutPart = l3Terms[0]
@@ -95,7 +95,6 @@ export function buildSerperQueries(
       .replace(/\s+/g, " ")
       .trim();
     const core = baseWithoutPart || l3Terms[0];
-    pushPlan(3, `site:tiktok.com ${core}`);
     pushPlan(3, `site:tiktok.com ${core} ("part 1" OR "pt 1" OR "part 2")`);
   }
 
@@ -110,36 +109,7 @@ export function buildSerperQueries(
   return plans;
 }
 
-function isVietnameseTitle(text: string): boolean {
-  return /[ăâđêôơưàáạảãầấậẩẫằắặẳẵèéẹẻẽềếệểễìíịỉĩòóọỏõồốộổỗờớợởỡùúụủũừứựửữỳýỵỷỹ]/i.test(text);
-}
-
-async function resolveGoogleGotoUrl(rawUrl: string): Promise<string> {
-  if (!rawUrl.includes("google.com/goto")) return rawUrl;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 3_500);
-  try {
-    const res = await fetch(rawUrl, {
-      method: "GET",
-      redirect: "manual",
-      headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" },
-      signal: controller.signal,
-    });
-    const loc = res.headers.get("location");
-    if (loc && loc.startsWith("http")) return loc;
-    return rawUrl;
-  } catch {
-    return rawUrl;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-async function runSingleSerperQuery(
-  apiKey: string,
-  query: string,
-  locale: { gl: string; hl: string }
-): Promise<SerperOrganicItem[]> {
+async function runSingleSerperQuery(apiKey: string, query: string): Promise<SerperOrganicItem[]> {
   const res = await fetch("https://google.serper.dev/search", {
     method: "POST",
     headers: {
@@ -149,8 +119,6 @@ async function runSingleSerperQuery(
     body: JSON.stringify({
       q: query,
       num: 10,
-      gl: locale.gl,
-      hl: locale.hl,
     }),
   });
 
@@ -208,40 +176,23 @@ export async function searchTikTokWithSerper(
 }> {
   const queryPlans = buildSerperQueries(keywords, youtube);
   const byUrl = new Map<string, RawTikTokCandidate>();
-  const isVi = isVietnameseTitle(youtube.title) || Boolean(youtube.transcriptLanguage?.toLowerCase().startsWith("vi"));
-  const locale = isVi ? { gl: "vn", hl: "vi" } : { gl: "us", hl: "en" };
   let queriesExecuted = 0;
   let earlyExited = false;
 
   for (let i = 0; i < queryPlans.length; i++) {
     const plan = queryPlans[i];
-    const items = await runSingleSerperQuery(apiKey, plan.query, locale);
+    const items = await runSingleSerperQuery(apiKey, plan.query);
     queriesExecuted++;
 
-    // Giải mã song song các link google.com/goto?url=... (chiếm tới 90% kết quả Serper gần đây!) thành link tiktok.com thật!
-    const resolvedItems = await Promise.all(
-      items.map(async (item) => {
-        if (!item.link) return null;
-        const finalLink = item.link.includes("google.com/goto")
-          ? await resolveGoogleGotoUrl(item.link)
-          : item.link;
-        return { ...item, link: finalLink };
-      })
-    );
-
-    for (const item of resolvedItems) {
-      if (!item?.link) continue;
+    for (const item of items) {
+      if (!item.link) continue;
       const normalized = normalizeTikTokUrl(item.link);
       if (!normalized) continue;
-      const itemTitle = (item.title ?? "").trim() || normalized;
-      const itemSnippet = (item.snippet ?? "").trim();
-      // Nếu YouTube gốc tiếng Anh -> bỏ qua kết quả tiếng Việt / vietsub
-      if (!isVi && isVietnameseTitle(`${itemTitle} ${itemSnippet}`)) continue;
       if (!byUrl.has(normalized)) {
         byUrl.set(normalized, {
           url: normalized,
-          title: itemTitle,
-          snippet: itemSnippet,
+          title: (item.title ?? "").trim() || normalized,
+          snippet: (item.snippet ?? "").trim(),
           authorHandle: extractTikTokHandleFromUrl(normalized),
           matchedLayer: plan.layer,
           queryUsed: plan.query,

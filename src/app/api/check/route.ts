@@ -37,7 +37,7 @@ function mergeCandidates(
       byUrl.set(item.url, item);
     }
   }
-  return Array.from(byUrl.values()).slice(0, 30);
+  return Array.from(byUrl.values()).slice(0, 22);
 }
 
 export async function POST(req: Request) {
@@ -181,8 +181,8 @@ export async function POST(req: Request) {
           const analysis = await analyzeYouTubeVideo(config.geminiApiKey, youtube);
 
           const searchProgressMsg: Record<SearchMode, string> = {
-            apify: "Bước 3/4: Đang quét TikTok qua Apify (4 luồng song song đủ 4 lớp từ khóa + Mới nhất)...",
-            apify_serper: "Bước 3/4: Đang quét song song bên trong TikTok (Apify 4 luồng) + Google (Serper)...",
+            apify: "Bước 3/4: Đang hoàn tất quét TikTok qua Apify (2 luồng song song)...",
+            apify_serper: "Bước 3/4: Đang quét song song bên trong TikTok (Apify) + Google (Serper)...",
             serper: "Bước 3/4: Đang quét site:tiktok.com qua Serper.dev (4 lớp từ khóa)...",
             gemini_grounding: "Bước 3/4: Đang quét site:tiktok.com qua Gemini Google Search Grounding...",
           };
@@ -308,14 +308,14 @@ export async function POST(req: Request) {
             queriesExecuted = groundRes.queriesExecuted;
           }
 
-          // Bước 3b: Quét OCR ảnh bìa HÀNG LOẠT (tới 18 clip) + đối chiếu 4 lớp từ khóa & tên nhân vật bằng Gemini Vision!
+          // Bước 3b: AI đối chiếu lọc clip trùng tên ngẫu nhiên
           if (candidates.length > 0) {
             send({
               type: "item_progress",
               index: i,
               videoId,
               step: "gemini_verify",
-              message: `Đang quét OCR ảnh bìa hàng loạt & đối chiếu ${candidates.length} kết quả TikTok bằng Gemini Vision...`,
+              message: `Đang lọc nhanh ${candidates.length} kết quả TikTok bằng Gemini...`,
             });
           }
 
@@ -323,11 +323,10 @@ export async function POST(req: Request) {
             config.geminiApiKey,
             youtube,
             analysis.summaryVi,
-            candidates,
-            analysis.keywords
+            candidates
           );
 
-          // Bước 4: Soi sâu 2 vòng không cắt ngưỡng cứng — Vòng 1 OCR ảnh bìa đối chiếu 4 lớp từ khóa & tên nhân vật -> Vòng 2 tải audio/video TikTok nghe trực tiếp!
+          // Bước 4: Soi sâu 2 vòng (Vòng 1 OCR ảnh bìa siêu tốc -> Vòng 2 tải audio nếu cần + Early-Stop)
           const deepEligibleCount = verified.matches.filter(
             (m) => m.url.includes("/video/") && (m.isPostedAfterYouTube !== false || m.isOfficialAccount)
           ).length;
@@ -338,15 +337,14 @@ export async function POST(req: Request) {
               index: i,
               videoId,
               step: "deep_verify",
-              message: `Bước 4/4: Đang soi OCR ảnh bìa & tải Audio đối chiếu Top ${topCount} clip TikTok nghi ngờ nhất...`,
+              message: `Bước 4/4: Đang soi nhanh OCR ảnh bìa & đối chiếu Top ${topCount} clip TikTok nghi ngờ nhất...`,
             });
             verified = await deepVerifyTopTikTokMatches(
               config.geminiApiKey,
               youtube,
               analysis.summaryVi,
               verified.matches,
-              5,
-              { keywords: analysis.keywords }
+              5
             );
           }
 

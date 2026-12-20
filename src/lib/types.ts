@@ -13,17 +13,13 @@ export type DeepVerifyVerdict =
   | "EXACT_REUP"
   | "SCRIPT_COPY"
   | "SAME_TOPIC_ONLY"
-  | "TALKING_HEAD_IGNORED"
   | "UNRELATED"
   | "FAILED";
 
 export interface DeepVerifyResult {
   verdict: DeepVerifyVerdict;
-  method: "ocr_gemini" | "subtitle" | "audio_gemini" | "failed";
+  method: "subtitle" | "audio_gemini" | "failed";
   score: number;
-  ocrText?: string | null;
-  reupTemplateMatched?: boolean;
-  isTalkingHead?: boolean;
   matchedQuote?: string | null;
   tikTokExcerpt?: string | null;
   explanation: string;
@@ -63,10 +59,9 @@ export interface KeywordItem {
 }
 
 export interface KeywordLayers {
-  characters?: string[]; // Tên nhân vật / người thật / thực thể chính trong video
   layer1: string[]; // Tiêu đề gốc + tên kênh + handle TikTok chính chủ
-  layer2: string[]; // 2-3 tiêu đề biến tấu / giật tít lách (kèm tên nhân vật)
-  layer3: string[]; // Tên nhân vật + từ khóa lõi / part 1 / part 2
+  layer2: string[]; // 2-3 tiêu đề biến tấu / giật tít lách
+  layer3: string[]; // Từ khóa lõi + part 1 / part 2
   layer4: string[]; // Câu Hook mở đầu 15 giây đầu
 }
 

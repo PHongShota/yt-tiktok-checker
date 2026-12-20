@@ -11,7 +11,6 @@ import {
   Flame,
   Heart,
   Quote,
-  ScanText,
   SearchX,
 } from "lucide-react";
 import type { VerifiedTikTokMatch } from "@/lib/types";
@@ -38,8 +37,8 @@ export function TikTokMatchesList({ matches, rawCandidateCount }: TikTokMatchesL
         </p>
         <p className="mt-0.5 text-xs text-zinc-500">
           {rawCandidateCount > 0
-            ? `Đã quét ${rawCandidateCount} link TikTok nhưng không thấy clip nào trùng nội dung (đã tự bỏ qua clip người thật nói trực tiếp). Bạn vẫn có thể bấm "Check nóng trên TikTok" ở bảng từ khóa bên dưới.`
-            : "Chưa tìm thấy clip TikTok nào khớp 4 lớp từ khóa (kèm tên nhân vật). Hãy kiểm tra nhanh bằng nút 'Check nóng trên TikTok' bên dưới."}
+            ? `Đã quét ${rawCandidateCount} link từ Google nhưng AI đã lọc bỏ hết do khác nội dung. Bạn vẫn nên bấm "Check nóng trên TikTok" ở bảng từ khóa bên dưới để chắc chắn 100%.`
+            : "Google không trả về clip TikTok nào khớp 4 lớp từ khóa. Hãy kiểm tra nhanh bằng nút 'Check nóng trên TikTok' bên dưới."}
         </p>
       </div>
     );
@@ -53,7 +52,7 @@ export function TikTokMatchesList({ matches, rawCandidateCount }: TikTokMatchesL
           Clip TikTok tìm thấy ({matches.length})
         </h4>
         <span className="text-[11px] text-zinc-500">
-          Đã đối chiếu OCR hình ảnh &amp; nghe Audio TikTok (bỏ qua người thật nói trực tiếp)
+          Đã lọc bởi Gemini (chỉ giữ mức khớp Cao & Trung bình)
         </span>
       </div>
 
@@ -161,30 +160,17 @@ export function TikTokMatchesList({ matches, rawCandidateCount }: TikTokMatchesL
                               ? "📝 XÁC NHẬN: XÀO LẠI KỊCH BẢN"
                               : match.deepVerify.verdict === "SAME_TOPIC_ONLY"
                                 ? "💬 ĐÃ SOI: CHỈ CÙNG CHỦ ĐỀ (Tự làm khác nội dung)"
-                                : match.deepVerify.verdict === "TALKING_HEAD_IGNORED"
-                                  ? "🚫 BỎ QUA: NGƯỜI THẬT NÓI TRỰC TIẾP"
-                                  : match.deepVerify.verdict === "UNRELATED"
-                                    ? "✕ ĐÃ SOI: KHÁC NỘI DUNG"
-                                    : "⚠️ Không đọc được ảnh bìa/phụ đề"}
+                                : match.deepVerify.verdict === "UNRELATED"
+                                  ? "✕ ĐÃ SOI: KHÁC NỘI DUNG"
+                                  : "⚠️ Không đọc được phụ đề/audio"}
                         </span>
-
-                        {match.deepVerify.reupTemplateMatched && (
-                          <span className="inline-flex items-center gap-1 rounded border border-rose-400/40 bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-rose-200">
-                            Form Reup chuẩn
-                          </span>
-                        )}
 
                         {match.deepVerify.method !== "failed" && (
                           <span className="inline-flex items-center gap-1 rounded bg-black/30 px-1.5 py-0.5 text-[10px] text-zinc-300">
-                            {match.deepVerify.method === "ocr_gemini" ? (
-                              <>
-                                <ScanText className="h-3 w-3 text-cyan-400" />
-                                Gemini OCR ảnh bìa
-                              </>
-                            ) : match.deepVerify.method === "subtitle" ? (
+                            {match.deepVerify.method === "subtitle" ? (
                               <>
                                 <Captions className="h-3 w-3 text-emerald-400" />
-                                Phụ đề TikTok + OCR
+                                Phụ đề TikTok
                               </>
                             ) : (
                               <>
@@ -199,15 +185,6 @@ export function TikTokMatchesList({ matches, rawCandidateCount }: TikTokMatchesL
                       <p className="mt-1 text-[11px] leading-relaxed opacity-90">
                         {match.deepVerify.explanation}
                       </p>
-
-                      {match.deepVerify.ocrText && (
-                        <div className="mt-1.5 flex items-start gap-1.5 rounded bg-black/35 px-2 py-1 text-[11px] text-cyan-200">
-                          <ScanText className="mt-0.5 h-3 w-3 shrink-0 text-cyan-400" />
-                          <span>
-                            <strong>OCR ảnh bìa:</strong> {match.deepVerify.ocrText}
-                          </span>
-                        </div>
-                      )}
 
                       {match.deepVerify.matchedQuote && (
                         <div className="mt-1.5 flex items-start gap-1.5 rounded bg-black/30 px-2 py-1 text-[11px] italic text-zinc-200">

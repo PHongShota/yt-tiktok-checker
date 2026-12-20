@@ -151,7 +151,7 @@ async function fetchTranscriptOnlyFast(canonicalUrl: string): Promise<{
       pythonBin,
       [scriptPath, canonicalUrl, "--transcript-only"],
       {
-        timeout: 10_000,
+        timeout: 4_500,
         maxBuffer: 2 * 1024 * 1024,
         env: {
           ...process.env,
@@ -186,7 +186,7 @@ async function fetchYouTubeMetadataDirectNode(
   apiKey: string
 ): Promise<YouTubeMetadata | null> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 11_000);
+  const timer = setTimeout(() => controller.abort(), 7_000);
   try {
     const apiUrl = `https://www.googleapis.com/youtube/v3/videos?part=snippet,statistics,contentDetails&id=${encodeURIComponent(videoId)}&key=${encodeURIComponent(apiKey)}`;
     // Chạy song song YouTube Data API v3 (~0.25s) và lấy phụ đề nhanh (timeout tối đa 4.5s)!
