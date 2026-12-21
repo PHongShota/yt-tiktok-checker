@@ -16,33 +16,184 @@ import type {
   YouTubeMetadata,
 } from "./types";
 
-const PRIMARY_MODEL = (process.env.GEMINI_MODEL || "gemini-3.5-flash-lite").trim();
+const PRIMARY_MODEL = (process.env.GEMINI_MODEL || "gemini-3.5-flash-lite")
+  .replace(/^models\//i, "")
+  .trim();
+
+// Chỉ giữ các model Gemini 3.x đang hoạt động; loại bỏ model 2.5 đã bị Google khóa với user mới (404)
+// và model sai tên (gemini-3.0-flash) từng gây che mất lỗi thực khi fallback.
 const MODEL_CANDIDATES = Array.from(
-  new Set([
-    PRIMARY_MODEL,
-    "gemini-3.5-flash-lite",
-    "gemini-3.5-flash",
-    "gemini-3.0-flash",
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
-  ])
+  new Set(
+    [
+      PRIMARY_MODEL,
+      "gemini-3.5-flash-lite",
+      "gemini-3.1-flash-lite",
+      "gemini-3.5-flash",
+      "gemini-3.6-flash",
+      "gemini-3-flash-preview",
+    ].filter(Boolean)
+  )
 );
 
-async function withRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
+const UNAVAILABLE_MODEL_TTL_MS = 30 * 60 * 1000;
+const DISCOVERED_MODELS_TTL_MS = 10 * 60 * 1000;
+
+const clientKeyFingerprints = new WeakMap<GoogleGenAI, string>();
+const unavailableModelsByKey = new Map<string, Map<string, number>>();
+const discoveredModelsByKey = new Map<string, { at: number; models: string[] }>();
+
+function getClientKeyId(ai: GoogleGenAI): string {
+  return clientKeyFingerprints.get(ai) ?? "default";
+}
+
+function markModelUnavailable(ai: GoogleGenAI, model: string): void {
+  const keyId = getClientKeyId(ai);
+  let bucket = unavailableModelsByKey.get(keyId);
+  if (!bucket) {
+    bucket = new Map<string, number>();
+    unavailableModelsByKey.set(keyId, bucket);
+  }
+  bucket.set(model, Date.now());
+}
+
+function clearModelUnavailable(ai: GoogleGenAI, model: string): void {
+  unavailableModelsByKey.get(getClientKeyId(ai))?.delete(model);
+}
+
+function isModelMarkedUnavailable(ai: GoogleGenAI, model: string): boolean {
+  const bucket = unavailableModelsByKey.get(getClientKeyId(ai));
+  const markedAt = bucket?.get(model);
+  if (!markedAt) return false;
+  if (Date.now() - markedAt > UNAVAILABLE_MODEL_TTL_MS) {
+    bucket?.delete(model);
+    return false;
+  }
+  return true;
+}
+
+type GeminiErrorKind = "not_found" | "quota" | "overloaded" | "other";
+
+function classifyGeminiError(err: unknown): { kind: GeminiErrorKind; message: string } {
+  const message = err instanceof Error ? err.message : String(err);
+  const lower = message.toLowerCase();
+  if (
+    message.includes("404") ||
+    message.includes("NOT_FOUND") ||
+    lower.includes("no longer available") ||
+    lower.includes("is not found for api version")
+  ) {
+    return { kind: "not_found", message };
+  }
+  if (
+    message.includes("429") ||
+    message.includes("RESOURCE_EXHAUSTED") ||
+    lower.includes("quota") ||
+    lower.includes("rate limit")
+  ) {
+    return { kind: "quota", message };
+  }
+  if (
+    message.includes("503") ||
+    message.includes("UNAVAILABLE") ||
+    lower.includes("high demand") ||
+    lower.includes("overloaded")
+  ) {
+    return { kind: "overloaded", message };
+  }
+  return { kind: "other", message };
+}
+
+function extractReadableErrorMessage(raw: string): string {
+  const trimmed = raw.trim();
+  const jsonStart = trimmed.indexOf("{");
+  if (jsonStart >= 0) {
+    try {
+      const parsed = JSON.parse(trimmed.slice(jsonStart)) as {
+        error?: { message?: string };
+        message?: string;
+      };
+      const nested = parsed?.error?.message || parsed?.message;
+      if (typeof nested === "string" && nested.trim()) {
+        return nested.trim().slice(0, 260);
+      }
+    } catch {
+      // Giữ nguyên chuỗi thô nếu không phải JSON hợp lệ
+    }
+  }
+  return trimmed.slice(0, 260);
+}
+
+function scoreDiscoveredModel(modelId: string): number {
+  const lower = modelId.toLowerCase();
+  const verMatch = lower.match(/^gemini-(\d+)(?:\.(\d+))?/);
+  const major = verMatch ? Number(verMatch[1]) : 0;
+  const minor = verMatch && verMatch[2] ? Number(verMatch[2]) : 0;
+  let score = major * 100 + minor * 10;
+  if (lower.includes("flash-lite")) score += 45;
+  else if (lower.includes("flash")) score += 30;
+  if (!lower.includes("preview") && !lower.includes("exp")) score += 5;
+  return score;
+}
+
+async function discoverLiveFlashModels(ai: GoogleGenAI): Promise<string[]> {
+  const keyId = getClientKeyId(ai);
+  const cached = discoveredModelsByKey.get(keyId);
+  if (cached && Date.now() - cached.at < DISCOVERED_MODELS_TTL_MS) {
+    return cached.models;
+  }
+
+  try {
+    const pager = await ai.models.list({ config: { pageSize: 100 } });
+    const found: string[] = [];
+    let scanned = 0;
+
+    for await (const m of pager) {
+      scanned++;
+      if (scanned > 150) break;
+
+      const id = (m.name || "").replace(/^models\//i, "").trim();
+      if (!id || !id.toLowerCase().startsWith("gemini-")) continue;
+
+      if (
+        Array.isArray(m.supportedActions) &&
+        m.supportedActions.length > 0 &&
+        !m.supportedActions.includes("generateContent")
+      ) {
+        continue;
+      }
+
+      // Loại model chuyên biệt / đời cũ đã bị khóa với key mới
+      if (
+        /(embedding|imagen|veo|tts|audio|transcribe|robotics|computer-use|image|live|aqa|bisociative|learnlm|^gemini-(1\.|2\.0|2\.5))/i.test(
+          id
+        )
+      ) {
+        continue;
+      }
+
+      if (!id.toLowerCase().includes("flash")) continue;
+      found.push(id);
+    }
+
+    const sorted = Array.from(new Set(found)).sort(
+      (a, b) => scoreDiscoveredModel(b) - scoreDiscoveredModel(a)
+    );
+    discoveredModelsByKey.set(keyId, { at: Date.now(), models: sorted });
+    return sorted;
+  } catch {
+    return [];
+  }
+}
+
+async function withRetry<T>(fn: () => Promise<T>, maxRetries = 1): Promise<T> {
   let lastError: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
       return await fn();
     } catch (err) {
       lastError = err;
-      const msg = err instanceof Error ? err.message : String(err);
-      const isRetryable =
-        msg.includes("429") ||
-        msg.includes("503") ||
-        msg.includes("RESOURCE_EXHAUSTED") ||
-        msg.includes("UNAVAILABLE") ||
-        msg.toLowerCase().includes("high demand") ||
-        msg.toLowerCase().includes("overloaded");
+      const { kind } = classifyGeminiError(err);
+      const isRetryable = kind === "quota" || kind === "overloaded";
       if (!isRetryable || attempt === maxRetries) {
         throw err;
       }
@@ -53,39 +204,89 @@ async function withRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
 }
 
 async function callWithModelFallback<T>(
+  ai: GoogleGenAI,
   runner: (model: string) => Promise<T>
 ): Promise<T> {
-  let lastError: unknown;
-  for (const model of MODEL_CANDIDATES) {
+  const failures: { model: string; kind: GeminiErrorKind; message: string }[] = [];
+  const tried = new Set<string>();
+
+  const tryCandidate = async (model: string): Promise<{ ok: true; value: T } | { ok: false }> => {
+    tried.add(model);
     try {
-      return await withRetry(() => runner(model));
+      const value = await withRetry(() => runner(model));
+      return { ok: true, value };
     } catch (err) {
-      lastError = err;
-      const msg = err instanceof Error ? err.message : String(err);
-      const lower = msg.toLowerCase();
-      const shouldFallback =
-        msg.includes("404") ||
-        msg.includes("NOT_FOUND") ||
-        lower.includes("no longer available") ||
-        msg.includes("503") ||
-        msg.includes("UNAVAILABLE") ||
-        msg.includes("429") ||
-        msg.includes("RESOURCE_EXHAUSTED") ||
-        lower.includes("high demand") ||
-        lower.includes("overloaded");
-      if (!shouldFallback) {
+      const { kind, message } = classifyGeminiError(err);
+      if (kind === "other") {
         throw err;
       }
+      if (kind === "not_found") {
+        markModelUnavailable(ai, model);
+      }
+      failures.push({ model, kind, message });
+      return { ok: false };
     }
+  };
+
+  for (const model of MODEL_CANDIDATES) {
+    if (isModelMarkedUnavailable(ai, model)) continue;
+    const res = await tryCandidate(model);
+    if (res.ok) return res.value;
   }
-  throw lastError;
+
+  // Safety net: tự dò danh sách model Flash đang bật thực tế trên chính API key này
+  const discovered = await discoverLiveFlashModels(ai);
+  let dynamicTried = 0;
+  for (const model of discovered) {
+    if (tried.has(model) || isModelMarkedUnavailable(ai, model)) continue;
+    dynamicTried++;
+    const res = await tryCandidate(model);
+    if (res.ok) return res.value;
+    if (dynamicTried >= 4) break;
+  }
+
+  // Nếu trước đó toàn bộ static model bị đánh dấu unavailable nhưng dynamic cũng không tìm ra -> thử lại PRIMARY_MODEL 1 lần
+  if (failures.length === 0 && PRIMARY_MODEL && !tried.has(PRIMARY_MODEL)) {
+    clearModelUnavailable(ai, PRIMARY_MODEL);
+    const res = await tryCandidate(PRIMARY_MODEL);
+    if (res.ok) return res.value;
+  }
+
+  const triedList = failures.map((f) => f.model).join(", ") || PRIMARY_MODEL;
+  const quotaFailure = failures.find((f) => f.kind === "quota");
+  if (quotaFailure) {
+    throw new Error(
+      `Gemini API chạm giới hạn quota/tốc độ (429) trên các model (${triedList}). Hãy đợi ~1 phút hoặc đổi Gemini API Key khác trong Cài đặt. Chi tiết (${quotaFailure.model}): ${extractReadableErrorMessage(quotaFailure.message)}`
+    );
+  }
+
+  const overloadedFailure = failures.find((f) => f.kind === "overloaded");
+  if (overloadedFailure) {
+    throw new Error(
+      `Máy chủ Google Gemini đang quá tải tạm thời (503) trên các model (${triedList}). Vui lòng thử lại sau ít giây. Chi tiết (${overloadedFailure.model}): ${extractReadableErrorMessage(overloadedFailure.message)}`
+    );
+  }
+
+  const primaryFailure = failures[0];
+  if (primaryFailure) {
+    throw new Error(
+      `Không tìm thấy model Gemini khả dụng (đã thử: ${triedList}). Chi tiết (${primaryFailure.model}): ${extractReadableErrorMessage(primaryFailure.message)}`
+    );
+  }
+
+  throw new Error("Không thể kết nối tới Gemini API.");
 }
 
 function createClient(apiKey: string): GoogleGenAI {
-  if (!apiKey.trim()) {
+  const trimmed = apiKey.trim();
+  if (!trimmed) {
     throw new Error("Chưa cấu hình GEMINI_API_KEY. Hãy mở phần Cài đặt (Settings) để nhập key.");
   }
-  return new GoogleGenAI({ apiKey: apiKey.trim() });
+  const client = new GoogleGenAI({ apiKey: trimmed });
+  const fingerprint =
+    trimmed.length > 10 ? `${trimmed.slice(0, 6)}:${trimmed.slice(-4)}` : `len:${trimmed.length}`;
+  clientKeyFingerprints.set(client, fingerprint);
+  return client;
 }
 
 function buildTrafficLightLabel(level: TrafficLightLevel): string {
@@ -148,7 +349,7 @@ Hãy phân tích video YouTube sau và trả về JSON đúng schema:
    - GREEN (ĐÈN XANH): Công nghệ/AI/Crypto sạch, hài đời thường, anime, game, kiến thức, drama giải trí sạch kiểm duyệt.
    - reasons: 1-3 lý do ngắn gọn bằng tiếng Việt.`;
 
-  const response = await callWithModelFallback((model) =>
+  const response = await callWithModelFallback(ai, (model) =>
     ai.models.generateContent({
       model,
       contents: prompt,
@@ -274,7 +475,7 @@ ${allKeywords.join("\n")}
 
 Hãy liệt kê tất cả các URL tiktok.com liên quan bạn tìm được kèm tiêu đề ngắn và tài khoản @handle.`;
 
-  const response = await callWithModelFallback((model) =>
+  const response = await callWithModelFallback(ai, (model) =>
     ai.models.generateContent({
       model,
       contents: prompt,
@@ -439,7 +640,7 @@ ${JSON.stringify(candidatesPayload)}
 5. Mỗi ứng viên trả về:
    - index, matchScore (0-100), confidence ("HIGH"|"MEDIUM"|"LOW"), isOfficialAccount (boolean), isLikelyDirectReup (boolean), reason (1 câu ngắn tiếng Việt).`;
 
-  const response = await callWithModelFallback((model) =>
+  const response = await callWithModelFallback(ai, (model) =>
     ai.models.generateContent({
       model,
       contents: prompt,
@@ -871,7 +1072,7 @@ ${effectiveSubtitle.slice(0, 5000)}
         ? [{ inlineData: coverInline }, prompt]
         : prompt;
 
-      const res = await callWithModelFallback((model) =>
+      const res = await callWithModelFallback(ai, (model) =>
         ai.models.generateContent({
           model,
           contents,
@@ -911,7 +1112,7 @@ ${effectiveSubtitle.slice(0, 5000)}
 
 Hãy NGHE kỹ lời thoại VÀ ĐỌC KỸ chữ in trên khung hình video trong file media TikTok đính kèm rồi đối chiếu trực tiếp với video YouTube gốc ở trên!`;
 
-        const res = await callWithModelFallback((model) =>
+        const res = await callWithModelFallback(ai, (model) =>
           ai.models.generateContent({
             model,
             contents: [
@@ -959,7 +1160,7 @@ Hãy NGHE kỹ lời thoại VÀ ĐỌC KỸ chữ in trên khung hình video tr
 
 Không tải được file âm thanh của clip này, nhưng có ảnh bìa khung hình TikTok đính kèm. Hãy ĐỌC KỸ toàn bộ chữ tiêu đề / Part 1 / Part 2 / phụ đề in trên khung hình để nhận diện xem đây có phải clip reup/cắt part từ video YouTube gốc hay không!`;
 
-    const res = await callWithModelFallback((model) =>
+    const res = await callWithModelFallback(ai, (model) =>
       ai.models.generateContent({
         model,
         contents: [
