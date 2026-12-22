@@ -457,13 +457,27 @@ export function QuickDownloadPanel() {
           </div>
           <div className="flex items-center gap-2">
             {urlInput.trim() && !isBusy && (
-              <button
-                type="button"
-                onClick={() => void handleFallbackDownload("best")}
-                className="rounded-md border border-rose-400/40 bg-rose-500/20 px-2 py-1 text-[11px] font-semibold text-rose-100 hover:bg-rose-500/30"
-              >
-                Thử tải dự phòng
-              </button>
+              <>
+                <a
+                  href="https://app.ytsave.to/en4/"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={() => {
+                    try { void navigator.clipboard?.writeText(urlInput.trim()); } catch { /* ignore */ }
+                  }}
+                  title="Tự copy link video và mở ytsave.to tải trực tiếp khi IP Render bị YouTube chặn"
+                  className="rounded-md border border-cyan-400/40 bg-cyan-500/15 px-2 py-1 text-[11px] font-semibold text-cyan-200 hover:bg-cyan-500/25"
+                >
+                  Copy &amp; Mở ytsave.to
+                </a>
+                <button
+                  type="button"
+                  onClick={() => void handleFallbackDownload("best")}
+                  className="rounded-md border border-rose-400/40 bg-rose-500/20 px-2 py-1 text-[11px] font-semibold text-rose-100 hover:bg-rose-500/30"
+                >
+                  Thử tải dự phòng
+                </button>
+              </>
             )}
             <button
               type="button"

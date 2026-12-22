@@ -67,7 +67,7 @@ const ENTRY_TTL_MS = 10 * 60 * 1000; // 10 phút
 const POST_DOWNLOAD_TTL_MS = 2 * 60 * 1000; // Giữ thêm 2 phút phòng trình duyệt retry / IDM
 const DOWNLOAD_TIMEOUT_MS = 4 * 60 * 1000; // 4 phút
 const RESOLVE_TTL_MS = 15 * 60 * 1000; // Cache link CDN 15 phút (YouTube URL sống ~6h)
-const RESOLVE_TIMEOUT_MS = 45 * 1000; // 45 giây tối đa để phân tích định dạng
+const RESOLVE_TIMEOUT_MS = 55 * 1000; // 55 giây tối đa (Python tự cắt deadline mềm ở 32s để trả lỗi thật)
 const MAX_RESOLVED_SESSIONS = 80;
 
 const ALLOWED_HOST_SUFFIXES = [

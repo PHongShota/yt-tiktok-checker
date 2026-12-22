@@ -13,6 +13,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
@@ -516,29 +517,21 @@ def build_strategies(platform: str, cookie_file: Optional[str]) -> List[Tuple[st
     if platform == "youtube":
         strategies: List[Tuple[str, Dict[str, Any]]] = []
         if cookie_file:
-            # Ưu tiên giữ cookiefile xuyên suốt các client hỗ trợ cookie ổn định trên yt-dlp 2026
             strategies.append(("YouTube (Cookies)", {"cookiefile": cookie_file}))
             strategies.append((
                 "YouTube TV + Cookies",
                 {"cookiefile": cookie_file, "extractor_args": {"youtube": {"player_client": ["tv_downgraded", "web"]}}},
             ))
-            strategies.append((
-                "YouTube Embedded + Cookies",
-                {"cookiefile": cookie_file, "extractor_args": {"youtube": {"player_client": ["web_embedded"]}}},
-            ))
-        # Dự phòng không cookie (khi chạy local hoặc khi cookie đã bị xoay vòng)
+        # Dự phòng không cookie (trên Render chỉ thử nhanh tránh dính timeout 45s vì CPU 0.1 core)
         strategies.append(("YouTube chuẩn", {}))
-        strategies.append((
-            "YouTube TV / Web",
-            {"extractor_args": {"youtube": {"player_client": ["tv_downgraded", "web"]}}},
-        ))
+        if not IS_RENDER:
+            strategies.append((
+                "YouTube TV / Web",
+                {"extractor_args": {"youtube": {"player_client": ["tv_downgraded", "web"]}}},
+            ))
         strategies.append((
             "YouTube Android VR",
             {"extractor_args": {"youtube": {"player_client": ["android_vr"]}}},
-        ))
-        strategies.append((
-            "YouTube Embedded",
-            {"extractor_args": {"youtube": {"player_client": ["web_embedded"]}}},
         ))
         return strategies
 
@@ -650,8 +643,9 @@ def main() -> int:
             "skip_download": True,
             "noplaylist": True,
             "ignore_no_formats_error": True,
-            "socket_timeout": 15,
-            "retries": 1,
+            "socket_timeout": 10 if IS_RENDER else 15,
+            "retries": 0 if IS_RENDER else 1,
+            "extractor_retries": 0,
             "logger": capture_logger,
             "http_headers": {"User-Agent": USER_AGENT},
         }
@@ -668,8 +662,15 @@ def main() -> int:
         strategies = build_strategies(platform, cookie_file)
         all_errors: List[str] = []
         last_error = ""
+        started_ts = time.monotonic()
+        soft_deadline_sec = 32.0 if IS_RENDER else 42.0
 
-        for _label, extra_opts in strategies:
+        for idx, (_label, extra_opts) in enumerate(strategies):
+            if idx > 0 and (time.monotonic() - started_ts) >= soft_deadline_sec:
+                break
+            # Nếu strategy 1 đã báo cookie hết hạn/xoay vòng -> bỏ qua luôn các strategy cookie còn lại
+            if idx > 0 and capture_logger.cookies_invalid and "cookiefile" in extra_opts:
+                continue
             ydl_opts = {**base_opts, **extra_opts}
             try:
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
