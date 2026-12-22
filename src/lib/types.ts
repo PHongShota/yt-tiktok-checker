@@ -223,3 +223,38 @@ export type StreamEvent =
       succeeded: number;
       failed: number;
     };
+
+export type DownloadQuality = "best" | "1080p" | "720p" | "480p" | "audio";
+
+export type DownloadStreamEvent =
+  | {
+      type: "status";
+      stage: "info" | "downloading" | "merging";
+      message: string;
+    }
+  | {
+      type: "progress";
+      percent: number;
+      downloadedBytes: number;
+      totalBytes: number;
+      speedBytes: number;
+      eta: number | null;
+      message: string;
+    }
+  | {
+      type: "ready";
+      token: string;
+      downloadUrl: string;
+      fileName: string;
+      fileSize: number;
+      title: string;
+      ext: string;
+      resolution: string;
+      duration: number;
+      hasFfmpeg: boolean;
+      platform: string;
+    }
+  | {
+      type: "error";
+      error: string;
+    };

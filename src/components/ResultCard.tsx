@@ -21,6 +21,7 @@ import {
 import type { CheckResult } from "@/lib/types";
 import { KeywordLayersPanel } from "./KeywordLayersPanel";
 import { TikTokMatchesList } from "./TikTokMatchesList";
+import { VideoDownloadBar } from "./VideoDownloadBar";
 
 interface ResultCardProps {
   result: CheckResult;
@@ -261,6 +262,13 @@ export function ResultCard({ result, isRunning, onRecheck }: ResultCardProps) {
             </div>
           </div>
         </div>
+
+        {/* Tải trực tiếp video YouTube vừa quét về máy */}
+        <VideoDownloadBar
+          url={youtube.url}
+          variant="card"
+          label="Tải video YouTube này về máy"
+        />
 
         {/* Red / Yellow Warning Banner */}
         {trafficLight.warningNote && (

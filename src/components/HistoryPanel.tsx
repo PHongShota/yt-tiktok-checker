@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Eye, Loader2, Search, Trash2 } from "lucide-react";
 import type { HistorySummaryItem, OverallStatus, TrafficLightLevel } from "@/lib/types";
+import { VideoDownloadBar } from "./VideoDownloadBar";
 
 interface HistoryPanelProps {
   refreshSignal: number;
@@ -176,6 +177,12 @@ export function HistoryPanel({
                   >
                     {statusStyle.text}
                   </span>
+
+                  <VideoDownloadBar
+                    url={item.url}
+                    variant="compact"
+                    label="Tải video"
+                  />
 
                   <button
                     type="button"

@@ -14,6 +14,7 @@ import {
   SearchX,
 } from "lucide-react";
 import type { VerifiedTikTokMatch } from "@/lib/types";
+import { VideoDownloadBar } from "./VideoDownloadBar";
 
 function formatShortViews(views?: number): string | null {
   if (typeof views !== "number" || views < 0) return null;
@@ -215,6 +216,12 @@ export function TikTokMatchesList({ matches, rawCandidateCount }: TikTokMatchesL
                       />
                     </div>
                   </div>
+
+                  <VideoDownloadBar
+                    url={match.url}
+                    variant="compact"
+                    label="Tải clip"
+                  />
 
                   <a
                     href={match.url}

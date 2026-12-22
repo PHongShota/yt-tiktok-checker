@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { AlertCircle, CheckCircle2, Loader2, Sparkles } from "lucide-react";
 import { Header } from "@/components/Header";
 import { HistoryPanel } from "@/components/HistoryPanel";
+import { QuickDownloadPanel } from "@/components/QuickDownloadPanel";
 import { ResultCard } from "@/components/ResultCard";
 import { SettingsModal } from "@/components/SettingsModal";
 import { UrlInputPanel } from "@/components/UrlInputPanel";
@@ -224,6 +225,8 @@ export default function HomePage() {
               onStartCheck={handleStartCheck}
               onLoadCachedResult={handleLoadCachedResult}
             />
+
+            <QuickDownloadPanel />
 
             {globalError && (
               <div className="flex items-center gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-200">
