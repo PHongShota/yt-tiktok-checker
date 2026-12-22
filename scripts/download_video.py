@@ -2,25 +2,36 @@
 """
 Tải video / audio trực tiếp từ link (YouTube, TikTok, Facebook, Instagram...) bằng yt-dlp.
 Xuất tiến trình dạng JSON-lines (stdout) để Next.js SSE stream real-time về trình duyệt.
-Tự động nhận diện ffmpeg:
-  - Có ffmpeg: tải chất lượng cao (1080p/best) và ghép hình+tiếng sang MP4 hoặc tách MP3.
-  - Không có ffmpeg: tự động chọn luồng progressive đã ghép sẵn hình+tiếng để không bị lỗi.
+Tính năng chống lỗi:
+  - Tự động nhận diện ffmpeg (cục bộ / hệ thống) để ghép MP4 chất lượng cao hoặc tách MP3.
+  - Tự động thử nhiều YouTube player_client (android_vr, tv_embedded, ios, mweb, web) + hỗ trợ YOUTUBE_COOKIES.
+  - Không bị lỗi văng file >500MB ở chế độ "best": ưu tiên <=1080p H.264/MP4 và tự hạ chất lượng nếu quá nặng.
+  - Fallback tự động sang TikWM HD API (không logo) nếu TikTok chặn IP máy chủ cloud (Render).
 """
 
+import base64
 import json
 import os
 import re
 import shutil
 import sys
+import tempfile
 import time
-from typing import Any, Dict, Optional
+import urllib.parse
+import urllib.request
+from typing import Any, Dict, List, Optional, Tuple
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8")
 
-MAX_FILESIZE_BYTES = 500 * 1024 * 1024  # 500 MB
+IS_RENDER = bool(os.environ.get("RENDER") or os.environ.get("RENDER_EXTERNAL_URL"))
+MAX_FILESIZE_BYTES = (420 if IS_RENDER else 800) * 1024 * 1024  # 420MB trên Render, 800MB local
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
+)
 
 
 def emit(payload: Dict[str, Any]) -> None:
@@ -64,16 +75,63 @@ def find_ffmpeg_dir() -> Optional[str]:
     if which_bin:
         return os.path.dirname(which_bin)
 
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    repo_root = os.path.abspath(os.path.join(script_dir, ".."))
+
     if os.name == "nt":
         local_app = os.environ.get("LOCALAPPDATA") or ""
+        user_profile = os.environ.get("USERPROFILE") or ""
         candidates = [
+            os.path.join(repo_root, "bin", "ffmpeg.exe"),
             r"C:\ffmpeg\bin\ffmpeg.exe",
             r"C:\Program Files\ffmpeg\bin\ffmpeg.exe",
             os.path.join(local_app, "Microsoft", "WinGet", "Links", "ffmpeg.exe"),
+            os.path.join(user_profile, "Documents", "TikTok_Tool_Pro", "ffmpeg.exe"),
+            os.path.join(user_profile, "Documents", "Download Video Youtube", "ffmpeg.exe"),
+            os.path.join(repo_root, "..", "PhongCut", "bin", "ffmpeg.exe"),
         ]
         for c in candidates:
             if c and os.path.isfile(c):
+                return os.path.dirname(os.path.abspath(c))
+    else:
+        for c in (os.path.join(repo_root, "bin", "ffmpeg"), "/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg"):
+            if os.path.isfile(c):
                 return os.path.dirname(c)
+
+    return None
+
+
+def resolve_cookies_file(out_dir: str) -> Optional[str]:
+    """Hỗ trợ YOUTUBE_COOKIES_FILE, YOUTUBE_COOKIES (Netscape text), YOUTUBE_COOKIES_BASE64 hoặc cookies.txt."""
+    env_file = (os.environ.get("YOUTUBE_COOKIES_FILE") or "").strip()
+    if env_file and os.path.isfile(env_file):
+        return env_file
+
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    repo_root = os.path.abspath(os.path.join(script_dir, ".."))
+    for local_cand in (
+        os.path.join(repo_root, "data", "cookies.txt"),
+        os.path.join(repo_root, "cookies.txt"),
+    ):
+        if os.path.isfile(local_cand) and os.path.getsize(local_cand) > 20:
+            return local_cand
+
+    raw_b64 = (os.environ.get("YOUTUBE_COOKIES_BASE64") or "").strip()
+    raw_txt = (os.environ.get("YOUTUBE_COOKIES") or "").strip()
+    content = ""
+    if raw_b64:
+        try:
+            content = base64.b64decode(raw_b64).decode("utf-8", errors="ignore")
+        except Exception:
+            content = ""
+    elif raw_txt:
+        content = raw_txt.replace("\\n", "\n")
+
+    if content and ("youtube.com" in content or "\t" in content):
+        cookie_path = os.path.join(out_dir, ".cookies.txt")
+        with open(cookie_path, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        return cookie_path
 
     return None
 
@@ -116,23 +174,249 @@ def select_format_string(quality: str, has_ffmpeg: bool, platform: str) -> str:
         return "bestaudio[ext=m4a]/bestaudio/best"
 
     if platform == "tiktok":
-        return "b[ext=mp4]/best[ext=mp4]/best"
+        return "b[ext=mp4]/best[ext=mp4]/bv*+ba/best"
+
+    max_mb = max(100, int(MAX_FILESIZE_BYTES // (1024 * 1024)) - 20)
+    fs = f"[filesize_approx<{max_mb}M]"
 
     if has_ffmpeg:
-        if quality == "1080p":
-            return "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/bv*[height<=1080]+ba/b[height<=1080]/best"
-        if quality == "720p":
-            return "bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720][ext=mp4]/bv*[height<=720]+ba/b[height<=720]/best"
         if quality == "480p":
-            return "bv*[height<=480][ext=mp4]+ba[ext=m4a]/b[height<=480][ext=mp4]/bv*[height<=480]+ba/b[height<=480]/best"
-        return "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/best"
+            return (
+                "bv*[height<=480][vcodec^=avc1]+ba[ext=m4a]/"
+                "bv*[height<=480][ext=mp4]+ba[ext=m4a]/"
+                "b[height<=480][ext=mp4]/bv*[height<=480]+ba/b[height<=480]/best"
+            )
+        if quality == "720p":
+            return (
+                f"bv*[height<=720][vcodec^=avc1]{fs}+ba[ext=m4a]/"
+                "bv*[height<=720][vcodec^=avc1]+ba[ext=m4a]/"
+                "bv*[height<=720][ext=mp4]+ba[ext=m4a]/"
+                "b[height<=720][ext=mp4]/bv*[height<=720]+ba/b[height<=720]/best"
+            )
+        # Cả "best" và "1080p": ưu tiên <=1080p H.264/MP4 dưới giới hạn dung lượng để tránh tải 4K >500MB bị văng
+        return (
+            f"bv*[height<=1080][vcodec^=avc1]{fs}+ba[ext=m4a]/"
+            f"bv*[height<=1080][ext=mp4]{fs}+ba[ext=m4a]/"
+            f"bv*[height<=720][ext=mp4]{fs}+ba[ext=m4a]/"
+            "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/"
+            "b[height<=1080][ext=mp4]/bv*[height<=1080]+ba/b[height<=1080]/best"
+        )
 
-    # Không có ffmpeg -> chỉ lấy định dạng đã ghép sẵn hình + tiếng để không lỗi merge
+    # Không có ffmpeg -> chỉ lấy định dạng đã ghép sẵn hình + tiếng
     if quality == "480p":
         return "b[height<=480][ext=mp4][acodec!=none][vcodec!=none]/b[height<=480][acodec!=none][vcodec!=none]/b[ext=mp4]/best"
     if quality == "720p":
         return "b[height<=720][ext=mp4][acodec!=none][vcodec!=none]/b[height<=720][acodec!=none][vcodec!=none]/b[ext=mp4]/best"
     return "b[ext=mp4][acodec!=none][vcodec!=none]/b[acodec!=none][vcodec!=none]/b[ext=mp4]/best"
+
+
+def clean_temp_media(out_dir: str) -> None:
+    try:
+        for f in os.listdir(out_dir):
+            if f.startswith("media."):
+                p = os.path.join(out_dir, f)
+                if os.path.isfile(p):
+                    os.remove(p)
+    except Exception:
+        pass
+
+
+def find_downloaded_file(out_dir: str, info: Dict[str, Any], ydl: Any) -> str:
+    req_dls = info.get("requested_downloads") or []
+    if req_dls and isinstance(req_dls[0], dict) and req_dls[0].get("filepath"):
+        cand = str(req_dls[0]["filepath"])
+        if os.path.isfile(cand) and os.path.getsize(cand) > 0:
+            return cand
+
+    try:
+        prepared = ydl.prepare_filename(info)
+        base, _ = os.path.splitext(prepared)
+        for ext_try in (".mp4", ".mp3", ".m4a", ".webm", ".mkv", ".mov"):
+            cand = base + ext_try
+            if os.path.isfile(cand) and os.path.getsize(cand) > 0:
+                return cand
+    except Exception:
+        pass
+
+    files = [
+        os.path.join(out_dir, f)
+        for f in os.listdir(out_dir)
+        if f.startswith("media.")
+        and os.path.isfile(os.path.join(out_dir, f))
+        and not f.endswith((".part", ".ytdl", ".temp"))
+        and os.path.getsize(os.path.join(out_dir, f)) > 0
+    ]
+    if files:
+        files.sort(key=lambda p: os.path.getsize(p), reverse=True)
+        return files[0]
+    return ""
+
+
+def download_stream_to_file(
+    media_url: str,
+    dest_path: str,
+    referer: Optional[str] = None,
+) -> int:
+    headers = {"User-Agent": USER_AGENT}
+    if referer:
+        headers["Referer"] = referer
+    req = urllib.request.Request(media_url, headers=headers)
+    downloaded = 0
+    last_emit = 0.0
+    t0 = time.monotonic()
+
+    with urllib.request.urlopen(req, timeout=30) as resp, open(dest_path, "wb") as out:
+        total = int(resp.headers.get("Content-Length") or 0)
+        if total > MAX_FILESIZE_BYTES:
+            raise ValueError(f"Video vượt quá giới hạn dung lượng ({format_bytes(MAX_FILESIZE_BYTES)}).")
+        while True:
+            chunk = resp.read(256 * 1024)
+            if not chunk:
+                break
+            out.write(chunk)
+            downloaded += len(chunk)
+            if downloaded > MAX_FILESIZE_BYTES:
+                raise ValueError(f"Video vượt quá giới hạn dung lượng ({format_bytes(MAX_FILESIZE_BYTES)}).")
+            now = time.monotonic()
+            if now - last_emit >= 0.35:
+                last_emit = now
+                elapsed = max(0.1, now - t0)
+                speed = downloaded / elapsed
+                pct = min(99.0, downloaded / total * 100.0) if total > 0 else 0.0
+                parts = [f"Đang tải {pct:.0f}%" if total > 0 else "Đang tải video..."]
+                if total > 0:
+                    parts.append(f"({format_bytes(downloaded)} / {format_bytes(total)})")
+                else:
+                    parts.append(f"({format_bytes(downloaded)})")
+                if speed > 0:
+                    parts.append(f"• {format_bytes(speed)}/s")
+                emit({
+                    "type": "progress",
+                    "percent": round(pct, 1),
+                    "downloadedBytes": int(downloaded),
+                    "totalBytes": int(total),
+                    "speedBytes": int(speed),
+                    "eta": int((total - downloaded) / speed) if total > downloaded and speed > 0 else None,
+                    "message": " ".join(parts),
+                })
+    return downloaded
+
+
+def try_tiktok_tikwm_fallback(url: str, out_dir: str, quality: str, has_ffmpeg: bool) -> Optional[Dict[str, Any]]:
+    """Fallback siêu ổn định cho TikTok khi IP máy chủ cloud bị TikTok chặn yt-dlp."""
+    try:
+        emit({
+            "type": "status",
+            "stage": "info",
+            "message": "Đang thử nguồn dự phòng TikTok HD (không logo)...",
+        })
+        api_url = "https://www.tikwm.com/api/?hd=1&url=" + urllib.parse.quote(url, safe="")
+        req = urllib.request.Request(
+            api_url,
+            headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        if payload.get("code") != 0 or not isinstance(payload.get("data"), dict):
+            return None
+        data = payload["data"]
+        if quality == "audio":
+            media_url = data.get("music") or data.get("play")
+            ext = "mp3" if data.get("music") else "mp4"
+        else:
+            media_url = data.get("hdplay") or data.get("play") or data.get("wmplay")
+            ext = "mp4"
+        if not media_url:
+            return None
+        if media_url.startswith("/"):
+            media_url = "https://www.tikwm.com" + media_url
+
+        dest = os.path.join(out_dir, f"media.{ext}")
+        size = download_stream_to_file(media_url, dest, referer="https://www.tikwm.com/")
+        if size <= 0 or not os.path.isfile(dest):
+            return None
+
+        title = str(data.get("title") or data.get("id") or "tiktok_video").strip()
+        vid_id = str(data.get("id") or "").strip()
+        duration = int(data.get("duration") or 0)
+        safe_title = sanitize_filename(title, fallback=vid_id or "tiktok")
+        suffix = f"_{vid_id}" if vid_id and vid_id not in safe_title else ""
+        return {
+            "type": "done",
+            "filePath": dest,
+            "fileName": f"{safe_title}{suffix}.{ext}",
+            "fileSize": size,
+            "title": title,
+            "ext": ext,
+            "resolution": "Audio" if quality == "audio" else ("HD" if data.get("hdplay") else "MP4"),
+            "duration": duration,
+            "hasFfmpeg": has_ffmpeg,
+            "platform": "tiktok",
+        }
+    except Exception:
+        return None
+
+
+def build_ytdlp_strategies(platform: str, cookie_file: Optional[str]) -> List[Tuple[str, Dict[str, Any]]]:
+    if platform == "youtube":
+        strategies: List[Tuple[str, Dict[str, Any]]] = []
+        if cookie_file:
+            strategies.append(("YouTube (Cookies)", {"cookiefile": cookie_file}))
+        # Chiến lược 1: mặc định (yt-dlp-ejs + node)
+        strategies.append(("YouTube chuẩn", {}))
+        # Chiến lược 2: android_vr + tv_embedded (thường vượt được lỗi JS challenge & bot check nhẹ)
+        strategies.append((
+            "YouTube Android VR / TV",
+            {"extractor_args": {"youtube": {"player_client": ["android_vr", "tv_embedded"]}}},
+        ))
+        # Chiến lược 3: ios + mweb
+        strategies.append((
+            "YouTube iOS / Mobile",
+            {"extractor_args": {"youtube": {"player_client": ["ios", "mweb"]}}},
+        ))
+        # Chiến lược 4: web_safari (HLS/progressive fallback)
+        strategies.append((
+            "YouTube Safari Fallback",
+            {"extractor_args": {"youtube": {"player_client": ["web_safari"]}}},
+        ))
+        return strategies
+
+    if platform == "tiktok":
+        return [
+            ("TikTok chuẩn", {}),
+            ("TikTok Mobile", {"extractor_args": {"tiktok": {"api_hostname": "api22-normal-c-useast2a.tiktokv.com"}}}),
+        ]
+
+    return [("Mặc định", {})]
+
+
+def format_friendly_error(raw_msg: str, platform: str, has_cookies: bool) -> str:
+    msg = re.sub(r"\x1b\[[0-9;]*m", "", raw_msg or "").strip()
+    low = msg.lower()
+    if platform == "youtube" and (
+        "sign in to confirm you're not a bot" in low
+        or "sign in to confirm" in low
+        or "confirm you’re not a bot" in low
+    ):
+        if IS_RENDER and not has_cookies:
+            return (
+                "YouTube đang chặn IP máy chủ cloud (Render) yêu cầu xác minh không phải bot. "
+                "Hãy thêm biến môi trường YOUTUBE_COOKIES (hoặc YOUTUBE_COOKIES_BASE64) trên Render, "
+                "hoặc chạy app trên máy tính (local) để tải bình thường!"
+            )
+        return (
+            "YouTube yêu cầu xác minh đăng nhập (chống bot) với video/IP này. "
+            "Hãy thêm file cookies.txt hoặc biến YOUTUBE_COOKIES để tải được video này."
+        )
+    if "private video" in low or "this video is private" in low:
+        return "Video này đang để chế độ Riêng tư (Private), không thể tải."
+    if "video unavailable" in low or "not available" in low:
+        return "Video không khả dụng, đã bị xóa hoặc bị giới hạn quốc gia."
+    if "file is larger than max-filesize" in low or "max_filesize" in low:
+        return "Video vượt quá giới hạn dung lượng. Hãy chọn chất lượng 720p hoặc 480p rồi thử lại."
+    if "requested format is not available" in low:
+        return "Định dạng chất lượng bạn chọn không có sẵn cho video này. Hãy thử chọn 'Tốt nhất (MP4)' hoặc 720p."
+    return f"Không thể tải video: {msg[:240]}"
 
 
 def main() -> int:
@@ -156,7 +440,7 @@ def main() -> int:
     try:
         import yt_dlp
     except ImportError:
-        emit({"type": "error", "error": "Máy chủ chưa cài yt-dlp."})
+        emit({"type": "error", "error": "Máy chủ chưa cài yt-dlp. Hãy cài gói trong scripts/requirements.txt."})
         return 1
 
     os.makedirs(out_dir, exist_ok=True)
@@ -164,6 +448,7 @@ def main() -> int:
     has_ffmpeg = bool(ffmpeg_dir)
     platform = detect_platform(url)
     fmt = select_format_string(quality, has_ffmpeg, platform)
+    cookie_file = resolve_cookies_file(out_dir)
 
     emit({
         "type": "status",
@@ -212,7 +497,7 @@ def main() -> int:
 
     out_tmpl = os.path.join(out_dir, "media.%(ext)s")
     node_bin = find_node_bin()
-    ydl_opts: Dict[str, Any] = {
+    base_opts: Dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,
@@ -227,18 +512,18 @@ def main() -> int:
         "progress_hooks": [progress_hook],
         "remote_components": ["ejs:github"],
         "http_headers": {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "User-Agent": USER_AGENT,
         },
     }
     if node_bin:
-        ydl_opts["js_runtimes"] = {"node": {"path": node_bin}}
+        base_opts["js_runtimes"] = {"node": {"path": node_bin}}
     else:
-        ydl_opts["js_runtimes"] = {"node": {}}
+        base_opts["js_runtimes"] = {"node": {}}
 
     if ffmpeg_dir:
-        ydl_opts["ffmpeg_location"] = ffmpeg_dir
+        base_opts["ffmpeg_location"] = ffmpeg_dir
         if quality == "audio":
-            ydl_opts["postprocessors"] = [
+            base_opts["postprocessors"] = [
                 {
                     "key": "FFmpegExtractAudio",
                     "preferredcodec": "mp3",
@@ -246,87 +531,93 @@ def main() -> int:
                 }
             ]
         else:
-            ydl_opts["merge_output_format"] = "mp4"
+            base_opts["merge_output_format"] = "mp4"
 
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            if not info:
-                emit({"type": "error", "error": "Không lấy được dữ liệu video từ đường link này."})
-                return 1
+    strategies = build_ytdlp_strategies(platform, cookie_file)
+    last_error = ""
 
-            # Tìm file đã tải thực tế trong thư mục tạm
-            final_path = ""
-            req_dls = info.get("requested_downloads") or []
-            if req_dls and isinstance(req_dls[0], dict) and req_dls[0].get("filepath"):
-                cand = str(req_dls[0]["filepath"])
-                if os.path.isfile(cand):
-                    final_path = cand
-
-            if not final_path:
-                prepared = ydl.prepare_filename(info)
-                base, _ = os.path.splitext(prepared)
-                for ext_try in (".mp4", ".mp3", ".m4a", ".webm", ".mkv", ".mov"):
-                    if os.path.isfile(base + ext_try):
-                        final_path = base + ext_try
-                        break
-
-            if not final_path:
-                files = [
-                    os.path.join(out_dir, f)
-                    for f in os.listdir(out_dir)
-                    if os.path.isfile(os.path.join(out_dir, f)) and not f.endswith(".part")
-                ]
-                if files:
-                    files.sort(key=lambda p: os.path.getsize(p), reverse=True)
-                    final_path = files[0]
-
-            if not final_path or not os.path.isfile(final_path):
-                emit({
-                    "type": "error",
-                    "error": "Không tìm thấy file sau khi tải (video có thể vượt quá 500MB hoặc bị giới hạn).",
-                })
-                return 1
-
-            file_size = os.path.getsize(final_path)
-            if file_size <= 0:
-                emit({"type": "error", "error": "File tải về bị rỗng (0 byte)."})
-                return 1
-
-            ext = os.path.splitext(final_path)[1].lstrip(".").lower() or "mp4"
-            title = str(info.get("title") or info.get("id") or "video").strip()
-            vid_id = str(info.get("id") or "").strip()
-            height = info.get("height")
-            resolution = (
-                "Audio"
-                if quality == "audio"
-                else (f"{int(height)}p" if isinstance(height, (int, float)) and height > 0 else ext.upper())
-            )
-            duration = int(info.get("duration") or 0)
-
-            safe_title = sanitize_filename(title, fallback=vid_id or "video")
-            suffix = f"_{vid_id}" if vid_id and vid_id not in safe_title else ""
-            download_name = f"{safe_title}{suffix}.{ext}"
-
+    for idx, (label, extra_opts) in enumerate(strategies):
+        if idx > 0:
+            clean_temp_media(out_dir)
             emit({
-                "type": "done",
-                "filePath": final_path,
-                "fileName": download_name,
-                "fileSize": file_size,
-                "title": title,
-                "ext": ext,
-                "resolution": resolution,
-                "duration": duration,
-                "hasFfmpeg": has_ffmpeg,
-                "platform": platform,
+                "type": "status",
+                "stage": "info",
+                "message": f"Đang thử phương thức dự phòng ({idx + 1}/{len(strategies)}: {label})...",
             })
+        ydl_opts = {**base_opts, **extra_opts}
+        # Nếu lần cuối của YouTube vẫn lỗi format -> hạ format xuống progressive/best an toàn hơn
+        if platform == "youtube" and idx == len(strategies) - 1 and quality != "audio":
+            ydl_opts["format"] = "b[height<=720][ext=mp4]/b[ext=mp4]/b/best"
+
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+                if not info:
+                    last_error = "Không lấy được dữ liệu video từ đường link này."
+                    continue
+
+                final_path = find_downloaded_file(out_dir, info, ydl)
+                if not final_path or not os.path.isfile(final_path):
+                    last_error = "File is larger than max-filesize or no output file produced."
+                    # Nếu bị giới hạn dung lượng -> thử hạ xuống 720p ở vòng tiếp theo
+                    if quality in ("best", "1080p"):
+                        base_opts["format"] = select_format_string("720p", has_ffmpeg, platform)
+                    continue
+
+                file_size = os.path.getsize(final_path)
+                if file_size <= 0:
+                    last_error = "File tải về bị rỗng (0 byte)."
+                    continue
+
+                ext = os.path.splitext(final_path)[1].lstrip(".").lower() or "mp4"
+                title = str(info.get("title") or info.get("id") or "video").strip()
+                vid_id = str(info.get("id") or "").strip()
+                height = info.get("height")
+                resolution = (
+                    "Audio"
+                    if quality == "audio"
+                    else (f"{int(height)}p" if isinstance(height, (int, float)) and height > 0 else ext.upper())
+                )
+                duration = int(info.get("duration") or 0)
+
+                safe_title = sanitize_filename(title, fallback=vid_id or "video")
+                suffix = f"_{vid_id}" if vid_id and vid_id not in safe_title else ""
+                download_name = f"{safe_title}{suffix}.{ext}"
+
+                emit({
+                    "type": "done",
+                    "filePath": final_path,
+                    "fileName": download_name,
+                    "fileSize": file_size,
+                    "title": title,
+                    "ext": ext,
+                    "resolution": resolution,
+                    "duration": duration,
+                    "hasFfmpeg": has_ffmpeg,
+                    "platform": platform,
+                })
+                return 0
+        except Exception as exc:
+            last_error = str(exc).strip()
+            low_err = last_error.lower()
+            # Lỗi video riêng tư / đã xóa -> dừng ngay không cần retry
+            if "private video" in low_err or "this video has been removed" in low_err:
+                break
+            continue
+
+    # Fallback TikWM HD (không logo) nếu yt-dlp bị TikTok chặn
+    if platform == "tiktok":
+        clean_temp_media(out_dir)
+        tikwm_res = try_tiktok_tikwm_fallback(url, out_dir, quality, has_ffmpeg)
+        if tikwm_res:
+            emit(tikwm_res)
             return 0
-    except Exception as exc:
-        msg = str(exc).strip()
-        # Rút gọn lỗi ANSI / verbose từ yt-dlp
-        msg = re.sub(r"\x1b\[[0-9;]*m", "", msg)
-        emit({"type": "error", "error": f"Không thể tải video: {msg[:240]}"})
-        return 1
+
+    emit({
+        "type": "error",
+        "error": format_friendly_error(last_error, platform, has_cookies=bool(cookie_file)),
+    })
+    return 1
 
 
 if __name__ == "__main__":

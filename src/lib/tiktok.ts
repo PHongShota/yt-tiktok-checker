@@ -35,6 +35,22 @@ function resolvePythonExecutable(): string {
     return process.env.PYTHON_BIN;
   }
 
+  const venvCandidates =
+    process.platform === "win32"
+      ? [
+          path.join(process.cwd(), ".venv", "Scripts", "python.exe"),
+          path.join(process.cwd(), "scripts", ".venv", "Scripts", "python.exe"),
+        ]
+      : [
+          path.join(process.cwd(), ".venv", "bin", "python"),
+          path.join(process.cwd(), "scripts", ".venv", "bin", "python"),
+        ];
+  for (const candidate of venvCandidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+
   const localAppData = process.env.LOCALAPPDATA;
   if (localAppData) {
     const candidates = [

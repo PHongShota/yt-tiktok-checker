@@ -12,6 +12,7 @@ import type { DownloadStreamEvent } from "@/lib/types";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+export const maxDuration = 300;
 
 interface DownloadRequestBody {
   url?: string;
@@ -52,14 +53,23 @@ export async function POST(req: Request) {
   const stream = new ReadableStream({
     async start(controller) {
       let closed = false;
-      const send = (event: DownloadStreamEvent) => {
+      const safeEnqueue = (text: string) => {
         if (closed) return;
         try {
-          controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+          controller.enqueue(encoder.encode(text));
         } catch {
           closed = true;
         }
       };
+
+      const send = (event: DownloadStreamEvent) => {
+        safeEnqueue(`data: ${JSON.stringify(event)}\n\n`);
+      };
+
+      // Keepalive mỗi 8s để Render / Cloudflare / Nginx không ngắt kết nối SSE khi đang ghép ffmpeg
+      const heartbeat = setInterval(() => {
+        safeEnqueue(": keepalive\n\n");
+      }, 8_000);
 
       try {
         await runVideoDownload(validated.url, quality, send, req.signal);
@@ -69,6 +79,7 @@ export async function POST(req: Request) {
           error: err instanceof Error ? err.message : "Đã xảy ra lỗi khi tải video.",
         });
       } finally {
+        clearInterval(heartbeat);
         if (!closed) {
           closed = true;
           try {
@@ -86,6 +97,7 @@ export async function POST(req: Request) {
       "Content-Type": "text/event-stream; charset=utf-8",
       "Cache-Control": "no-cache, no-transform",
       Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
     },
   });
 }
@@ -107,6 +119,38 @@ export async function GET(req: Request) {
 
   try {
     const stat = fs.statSync(entry.filePath);
+    const totalSize = stat.size;
+    const rangeHeader = req.headers.get("range");
+    const commonHeaders: Record<string, string> = {
+      "Content-Type": entry.mimeType,
+      "Content-Disposition": buildContentDisposition(entry.fileName),
+      "Accept-Ranges": "bytes",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+    };
+
+    if (rangeHeader) {
+      const m = rangeHeader.match(/bytes=(\d*)-(\d*)/i);
+      if (m) {
+        const start = m[1] ? Math.min(totalSize - 1, Number(m[1])) : 0;
+        const end = m[2] ? Math.min(totalSize - 1, Number(m[2])) : totalSize - 1;
+        if (Number.isFinite(start) && Number.isFinite(end) && start <= end && totalSize > 0) {
+          const chunkSize = end - start + 1;
+          const nodeStream = fs.createReadStream(entry.filePath, { start, end });
+          nodeStream.once("close", () => touchAfterDownload(token));
+          const webStream = Readable.toWeb(nodeStream) as ReadableStream;
+          return new Response(webStream, {
+            status: 206,
+            headers: {
+              ...commonHeaders,
+              "Content-Range": `bytes ${start}-${end}/${totalSize}`,
+              "Content-Length": String(chunkSize),
+            },
+          });
+        }
+      }
+    }
+
     const nodeStream = fs.createReadStream(entry.filePath);
     nodeStream.once("close", () => {
       touchAfterDownload(token);
@@ -117,14 +161,35 @@ export async function GET(req: Request) {
     return new Response(webStream, {
       status: 200,
       headers: {
-        "Content-Type": entry.mimeType,
-        "Content-Length": String(stat.size),
-        "Content-Disposition": buildContentDisposition(entry.fileName),
-        "Cache-Control": "no-store",
-        "X-Content-Type-Options": "nosniff",
+        ...commonHeaders,
+        "Content-Length": String(totalSize),
       },
     });
   } catch {
     return NextResponse.json({ error: "Không thể đọc file video để truyền tải." }, { status: 500 });
+  }
+}
+
+export async function HEAD(req: Request) {
+  const { searchParams } = new URL(req.url);
+  const token = (searchParams.get("token") ?? "").trim();
+  const entry = token ? getPreparedDownload(token) : null;
+  if (!entry) {
+    return new Response(null, { status: 404 });
+  }
+  try {
+    const stat = fs.statSync(entry.filePath);
+    return new Response(null, {
+      status: 200,
+      headers: {
+        "Content-Type": entry.mimeType,
+        "Content-Length": String(stat.size),
+        "Content-Disposition": buildContentDisposition(entry.fileName),
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "no-store",
+      },
+    });
+  } catch {
+    return new Response(null, { status: 500 });
   }
 }

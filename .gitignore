@@ -11,6 +11,7 @@
 # local env & db
 .env*.local
 .env
+cookies.txt
 data/
 *.db
 *.db-journal

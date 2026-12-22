@@ -68,6 +68,23 @@ export function resolvePythonExecutable(): string {
     return process.env.PYTHON_BIN;
   }
 
+  // Ưu tiên môi trường .venv ngay trong thư mục dự án (hỗ trợ uv / venv trên Windows & Linux)
+  const venvCandidates =
+    process.platform === "win32"
+      ? [
+          path.join(process.cwd(), ".venv", "Scripts", "python.exe"),
+          path.join(process.cwd(), "scripts", ".venv", "Scripts", "python.exe"),
+        ]
+      : [
+          path.join(process.cwd(), ".venv", "bin", "python"),
+          path.join(process.cwd(), "scripts", ".venv", "bin", "python"),
+        ];
+  for (const candidate of venvCandidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+
   const localAppData = process.env.LOCALAPPDATA;
   if (localAppData) {
     const candidates = [
@@ -106,10 +123,36 @@ export function cleanupExpiredDownloads(): void {
   }
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function getTokenTempDir(token: string): string {
+  return path.join(os.tmpdir(), `yt_checker_dl_${token}`);
+}
+
 export function getPreparedDownload(token: string): PreparedDownloadEntry | null {
   cleanupExpiredDownloads();
   const store = getDownloadStore();
-  const entry = store.get(token);
+  let entry = store.get(token);
+
+  // Fallback đọc từ đĩa (meta.json) phòng trường hợp Next.js reload module / đa worker
+  if (!entry && UUID_RE.test(token)) {
+    try {
+      const dir = getTokenTempDir(token);
+      const metaPath = path.join(dir, "meta.json");
+      if (fs.existsSync(metaPath)) {
+        const parsed = JSON.parse(fs.readFileSync(metaPath, "utf-8")) as PreparedDownloadEntry;
+        if (parsed && parsed.expiresAt > Date.now() && parsed.filePath && fs.existsSync(parsed.filePath)) {
+          entry = parsed;
+          store.set(token, entry);
+        } else {
+          cleanupTempDir(dir);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
   if (!entry) return null;
   if (!fs.existsSync(entry.filePath)) {
     cleanupTempDir(entry.tempDir);
@@ -242,7 +285,9 @@ export async function runVideoDownload(
 ): Promise<void> {
   cleanupExpiredDownloads();
 
-  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "yt_checker_dl_"));
+  const token = crypto.randomUUID();
+  const tempDir = getTokenTempDir(token);
+  fs.mkdirSync(tempDir, { recursive: true });
   const scriptPath = path.join(process.cwd(), "scripts", "download_video.py");
   const pythonBin = resolvePythonExecutable();
 
@@ -333,7 +378,6 @@ export async function runVideoDownload(
           readyEmitted = true;
           onEvent({ type: "error", error: msg.error });
         } else if (msg.type === "done") {
-          const token = crypto.randomUUID();
           const now = Date.now();
           const entry: PreparedDownloadEntry = {
             token,
@@ -352,6 +396,11 @@ export async function runVideoDownload(
             expiresAt: now + ENTRY_TTL_MS,
           };
           getDownloadStore().set(token, entry);
+          try {
+            fs.writeFileSync(path.join(tempDir, "meta.json"), JSON.stringify(entry), "utf-8");
+          } catch {
+            // ignore
+          }
           readyEmitted = true;
           onEvent({
             type: "ready",

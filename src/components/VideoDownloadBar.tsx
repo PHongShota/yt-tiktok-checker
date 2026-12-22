@@ -68,22 +68,37 @@ export async function requestVideoDownload(
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
 
+  const processChunk = (chunk: string) => {
+    const lines = chunk.split(/\r?\n/);
+    for (const rawLine of lines) {
+      if (!rawLine.startsWith("data:")) continue;
+      const jsonStr = rawLine.slice(5).trim();
+      if (!jsonStr) continue;
+      try {
+        const event = JSON.parse(jsonStr) as DownloadStreamEvent;
+        onEvent(event);
+      } catch {
+        // ignore malformed keepalive/partial event
+      }
+    }
+  };
+
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
 
     buffer += decoder.decode(value, { stream: true });
-    const chunks = buffer.split("\n\n");
+    const chunks = buffer.split(/\r?\n\r?\n/);
     buffer = chunks.pop() ?? "";
 
     for (const chunk of chunks) {
-      const line = chunk
-        .split("\n")
-        .find((l) => l.startsWith("data: "));
-      if (!line) continue;
-      const event = JSON.parse(line.slice(6)) as DownloadStreamEvent;
-      onEvent(event);
+      processChunk(chunk);
     }
+  }
+
+  buffer += decoder.decode();
+  if (buffer.trim()) {
+    processChunk(buffer);
   }
 }
 
