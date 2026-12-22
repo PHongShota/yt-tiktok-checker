@@ -6,11 +6,12 @@ ENV NODE_ENV=production
 ENV NEXT_TELEMETRY_DISABLED=1
 ENV PYTHONIOENCODING=utf-8
 
-# Cài Python 3, ffmpeg (ghép 1080p MP4) & thư viện trích xuất / tải video
+# Cài Python 3, ffmpeg (ghép 1080p MP4 on-the-fly), aria2 (tải đa luồng dự phòng) & thư viện trích xuất / tải video
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 \
     python3-pip \
     ffmpeg \
+    aria2 \
     ca-certificates \
   && rm -rf /var/lib/apt/lists/*
 

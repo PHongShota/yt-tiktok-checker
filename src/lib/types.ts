@@ -230,6 +230,37 @@ export type StreamEvent =
 
 export type DownloadQuality = "best" | "1080p" | "720p" | "480p" | "audio";
 
+export type DownloadStreamMode = "direct_proxy" | "ffmpeg_pipe";
+
+export interface PublicDownloadFormat {
+  id: string;
+  quality: DownloadQuality | "360p";
+  label: string;
+  resolution: string;
+  ext: string;
+  fileSize: number;
+  fileName: string;
+  mode: DownloadStreamMode;
+  streamUrl: string;
+  fps?: number | null;
+  vcodec?: string | null;
+  acodec?: string | null;
+}
+
+export interface ResolvedVideoInfo {
+  sessionId: string;
+  url: string;
+  title: string;
+  thumbnail: string | null;
+  duration: number;
+  platform: string;
+  uploader: string | null;
+  hasFfmpeg: boolean;
+  cached: boolean;
+  resolveMs: number;
+  formats: PublicDownloadFormat[];
+}
+
 export type DownloadStreamEvent =
   | {
       type: "status";

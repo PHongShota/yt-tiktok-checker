@@ -57,6 +57,34 @@ class _CaptureLogger:
         pass
 
 
+def has_local_ejs() -> bool:
+    try:
+        import yt_dlp_ejs  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def find_aria2c_bin() -> Optional[str]:
+    env_bin = (os.environ.get("ARIA2C_BIN") or "").strip()
+    if env_bin and os.path.isfile(env_bin):
+        return env_bin
+    which_bin = shutil.which("aria2c")
+    if which_bin:
+        return which_bin
+    if os.name == "nt":
+        script_dir = os.path.dirname(os.path.abspath(__file__))
+        repo_root = os.path.abspath(os.path.join(script_dir, ".."))
+        for c in (
+            os.path.join(repo_root, "bin", "aria2c.exe"),
+            r"C:\aria2\aria2c.exe",
+            r"C:\Program Files\aria2\aria2c.exe",
+        ):
+            if os.path.isfile(c):
+                return c
+    return None
+
+
 def find_node_bin() -> Optional[str]:
     env_node = (os.environ.get("NODE_BIN") or "").strip()
     if env_node and os.path.isfile(env_node):
@@ -540,6 +568,7 @@ def main() -> int:
 
     out_tmpl = os.path.join(out_dir, "media.%(ext)s")
     node_bin = find_node_bin()
+    aria2c_bin = find_aria2c_bin()
     capture_logger = _CaptureLogger()
     base_opts: Dict[str, Any] = {
         "quiet": True,
@@ -552,13 +581,35 @@ def main() -> int:
         "socket_timeout": 20,
         "retries": 2,
         "fragment_retries": 2,
+        "concurrent_fragment_downloads": 8,
+        "http_chunk_size": 10 * 1024 * 1024,  # 10MB/chunk giúp tránh YouTube bóp băng thông 1 luồng
+        "buffersize": 1024 * 1024,
         "logger": capture_logger,
         "progress_hooks": [progress_hook],
-        "remote_components": ["ejs:github"],
         "http_headers": {
             "User-Agent": USER_AGENT,
         },
     }
+    if not has_local_ejs():
+        base_opts["remote_components"] = ["ejs:github"]
+    if aria2c_bin:
+        base_opts["external_downloader"] = aria2c_bin
+        base_opts["external_downloader_args"] = {
+            "aria2c": [
+                "-x", "8",
+                "-s", "8",
+                "-k", "1M",
+                "--min-split-size=1M",
+                "--file-allocation=none",
+                "--summary-interval=0",
+                "--console-log-level=error",
+            ]
+        }
+        emit({
+            "type": "status",
+            "stage": "downloading",
+            "message": "Đang tải đa luồng tốc độ cao (aria2c x8)...",
+        })
     if node_bin:
         base_opts["js_runtimes"] = {"node": {"path": node_bin}}
     else:
@@ -566,15 +617,7 @@ def main() -> int:
 
     if ffmpeg_dir:
         base_opts["ffmpeg_location"] = ffmpeg_dir
-        if quality == "audio":
-            base_opts["postprocessors"] = [
-                {
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": "mp3",
-                    "preferredquality": "192",
-                }
-            ]
-        else:
+        if quality != "audio":
             base_opts["merge_output_format"] = "mp4"
 
     strategies = build_ytdlp_strategies(platform, cookie_file)
