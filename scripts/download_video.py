@@ -38,12 +38,20 @@ def emit(payload: Dict[str, Any]) -> None:
     print(json.dumps(payload, ensure_ascii=False), flush=True)
 
 
-class _SilentLogger:
+class _CaptureLogger:
+    def __init__(self) -> None:
+        self.cookies_invalid = False
+        self.warnings: List[str] = []
+
     def debug(self, msg: Any) -> None:
         pass
 
     def warning(self, msg: Any) -> None:
-        pass
+        text = str(msg or "")
+        if "cookies are no longer valid" in text.lower() or "rotated in the browser" in text.lower():
+            self.cookies_invalid = True
+        if len(self.warnings) < 20:
+            self.warnings.append(text[:240])
 
     def error(self, msg: Any) -> None:
         pass
@@ -121,16 +129,31 @@ def resolve_cookies_file(out_dir: str) -> Optional[str]:
     content = ""
     if raw_b64:
         try:
-            content = base64.b64decode(raw_b64).decode("utf-8", errors="ignore")
+            clean_b64 = re.sub(r"\s+", "", raw_b64)
+            content = base64.b64decode(clean_b64).decode("utf-8", errors="ignore")
         except Exception:
             content = ""
     elif raw_txt:
-        content = raw_txt.replace("\\n", "\n")
+        content = raw_txt.replace("\\n", "\n").replace("\\t", "\t")
+        # Tự động vá trường hợp dán trực tiếp vào ô 1 dòng bị mất \n trước .youtube.com
+        if "\n" not in content and ".youtube.com" in content:
+            content = "# Netscape HTTP Cookie File\n" + re.sub(r"\s+(?=\.?youtube\.com\b)", "\n", content)
+            repaired_lines = []
+            for ln in content.splitlines():
+                if ln.startswith("#") or not ln.strip():
+                    repaired_lines.append(ln)
+                elif "\t" not in ln:
+                    parts = ln.strip().split(None, 6)
+                    if len(parts) == 7:
+                        repaired_lines.append("\t".join(parts))
+                else:
+                    repaired_lines.append(ln)
+            content = "\n".join(repaired_lines)
 
     if content and ("youtube.com" in content or "\t" in content):
         cookie_path = os.path.join(out_dir, ".cookies.txt")
         with open(cookie_path, "w", encoding="utf-8") as fh:
-            fh.write(content)
+            fh.write(content.rstrip() + "\n")
         return cookie_path
 
     return None
@@ -361,23 +384,26 @@ def build_ytdlp_strategies(platform: str, cookie_file: Optional[str]) -> List[Tu
     if platform == "youtube":
         strategies: List[Tuple[str, Dict[str, Any]]] = []
         if cookie_file:
+            # Ưu tiên giữ cookiefile xuyên suốt các client hỗ trợ cookie (default + tv_downgraded + web_safari)
             strategies.append(("YouTube (Cookies)", {"cookiefile": cookie_file}))
-        # Chiến lược 1: mặc định (yt-dlp-ejs + node)
-        strategies.append(("YouTube chuẩn", {}))
-        # Chiến lược 2: android_vr + tv_embedded (thường vượt được lỗi JS challenge & bot check nhẹ)
+            strategies.append((
+                "YouTube TV + Cookies",
+                {"cookiefile": cookie_file, "extractor_args": {"youtube": {"player_client": ["tv_downgraded", "web"]}}},
+            ))
+            strategies.append((
+                "YouTube Safari + Cookies",
+                {"cookiefile": cookie_file, "extractor_args": {"youtube": {"player_client": ["web_safari"]}}},
+            ))
+        else:
+            strategies.append(("YouTube chuẩn", {}))
+        # Dự phòng không cookie (khi chạy local hoặc khi cookie hết hạn)
         strategies.append((
             "YouTube Android VR / TV",
             {"extractor_args": {"youtube": {"player_client": ["android_vr", "tv_embedded"]}}},
         ))
-        # Chiến lược 3: ios + mweb
         strategies.append((
             "YouTube iOS / Mobile",
             {"extractor_args": {"youtube": {"player_client": ["ios", "mweb"]}}},
-        ))
-        # Chiến lược 4: web_safari (HLS/progressive fallback)
-        strategies.append((
-            "YouTube Safari Fallback",
-            {"extractor_args": {"youtube": {"player_client": ["web_safari"]}}},
         ))
         return strategies
 
@@ -390,18 +416,35 @@ def build_ytdlp_strategies(platform: str, cookie_file: Optional[str]) -> List[Tu
     return [("Mặc định", {})]
 
 
-def format_friendly_error(raw_msg: str, platform: str, has_cookies: bool) -> str:
+def format_friendly_error(
+    raw_msg: str,
+    platform: str,
+    has_cookies: bool,
+    cookies_invalid: bool = False,
+) -> str:
     msg = re.sub(r"\x1b\[[0-9;]*m", "", raw_msg or "").strip()
     low = msg.lower()
+    if platform == "youtube" and cookies_invalid:
+        return (
+            "Cookie YouTube đã bị hết hạn / trình duyệt tự xoay vòng (rotated)! "
+            "Mẹo xuất cookie sống lâu: Mở Cửa sổ Ẩn danh (Ctrl+Shift+N) → đăng nhập YouTube phụ → "
+            "vào youtube.com/robots.txt → Export cookies.txt → ĐÓNG NGAY cửa sổ ẩn danh đó rồi nạp lại vào Cài đặt / Render."
+        )
     if platform == "youtube" and (
         "sign in to confirm you're not a bot" in low
         or "sign in to confirm" in low
         or "confirm you’re not a bot" in low
     ):
-        if IS_RENDER and not has_cookies:
+        if has_cookies:
+            return (
+                "YouTube từ chối cookie hiện tại trên IP Render (cookie có thể đã hết hạn hoặc bị xoay vòng). "
+                "Hãy xuất lại cookies.txt từ Cửa sổ Ẩn danh (vào youtube.com/robots.txt rồi đóng ngay cửa sổ ẩn danh) "
+                "và cập nhật lại trong Cài đặt / YOUTUBE_COOKIES_BASE64."
+            )
+        if IS_RENDER:
             return (
                 "YouTube đang chặn IP máy chủ cloud (Render) yêu cầu xác minh không phải bot. "
-                "Hãy thêm biến môi trường YOUTUBE_COOKIES (hoặc YOUTUBE_COOKIES_BASE64) trên Render, "
+                "Hãy thêm biến môi trường YOUTUBE_COOKIES_BASE64 trên Render (hoặc nạp cookies.txt trong Cài đặt), "
                 "hoặc chạy app trên máy tính (local) để tải bình thường!"
             )
         return (
@@ -497,9 +540,10 @@ def main() -> int:
 
     out_tmpl = os.path.join(out_dir, "media.%(ext)s")
     node_bin = find_node_bin()
+    capture_logger = _CaptureLogger()
     base_opts: Dict[str, Any] = {
         "quiet": True,
-        "no_warnings": True,
+        "no_warnings": False,
         "noprogress": True,
         "noplaylist": True,
         "format": fmt,
@@ -508,7 +552,7 @@ def main() -> int:
         "socket_timeout": 20,
         "retries": 2,
         "fragment_retries": 2,
-        "logger": _SilentLogger(),
+        "logger": capture_logger,
         "progress_hooks": [progress_hook],
         "remote_components": ["ejs:github"],
         "http_headers": {
@@ -615,7 +659,12 @@ def main() -> int:
 
     emit({
         "type": "error",
-        "error": format_friendly_error(last_error, platform, has_cookies=bool(cookie_file)),
+        "error": format_friendly_error(
+            last_error,
+            platform,
+            has_cookies=bool(cookie_file),
+            cookies_invalid=capture_logger.cookies_invalid,
+        ),
     })
     return 1
 
