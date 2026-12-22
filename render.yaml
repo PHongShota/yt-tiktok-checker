@@ -29,6 +29,10 @@ services:
         sync: false
       - key: YOUTUBE_API_KEY
         sync: false
+      - key: YOUTUBE_COOKIES
+        sync: false
+      - key: YOUTUBE_COOKIES_BASE64
+        sync: false
       - key: SEARCH_MODE
         value: apify
       - key: USE_CACHE

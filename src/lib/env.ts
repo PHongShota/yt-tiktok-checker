@@ -3,6 +3,33 @@ import path from "node:path";
 import type { AppSettingsInput, AppSettingsPublic, SearchMode } from "./types";
 
 const ENV_LOCAL_PATH = path.join(process.cwd(), ".env.local");
+const COOKIES_FILE_PATH = path.join(process.cwd(), "data", "cookies.txt");
+
+function getYoutubeCookiesStatus(): { has: boolean; source: "file" | "env" | "none" } {
+  try {
+    if (fs.existsSync(COOKIES_FILE_PATH) && fs.statSync(COOKIES_FILE_PATH).size > 20) {
+      return { has: true, source: "file" };
+    }
+    const rootCookies = path.join(process.cwd(), "cookies.txt");
+    if (fs.existsSync(rootCookies) && fs.statSync(rootCookies).size > 20) {
+      return { has: true, source: "file" };
+    }
+  } catch {
+    // ignore
+  }
+  const fileEnv = readEnvLocalMap();
+  const envVal = (
+    fileEnv.YOUTUBE_COOKIES_BASE64 ??
+    process.env.YOUTUBE_COOKIES_BASE64 ??
+    fileEnv.YOUTUBE_COOKIES ??
+    process.env.YOUTUBE_COOKIES ??
+    ""
+  ).trim();
+  if (envVal.length > 20) {
+    return { has: true, source: "env" };
+  }
+  return { has: false, source: "none" };
+}
 
 const APIFY_SLOT_KEYS = [
   "APIFY_API_TOKEN",
@@ -152,6 +179,8 @@ export function getPublicSettings(): AppSettingsPublic {
     apifyTokenSlots,
     hasYoutubeApiKey: Boolean(cfg.youtubeApiKey),
     youtubeApiKeyMasked: maskSecret(cfg.youtubeApiKey),
+    hasYoutubeCookies: getYoutubeCookiesStatus().has,
+    youtubeCookiesSource: getYoutubeCookiesStatus().source,
     searchMode: cfg.searchMode,
     earlyExit: cfg.earlyExit,
     useCache: cfg.useCache,
@@ -202,6 +231,36 @@ export function saveSettingsToEnvLocal(input: AppSettingsInput): AppSettingsPubl
     next.YOUTUBE_API_KEY = "";
   } else if (typeof input.youtubeApiKey === "string" && input.youtubeApiKey.trim().length > 0) {
     next.YOUTUBE_API_KEY = input.youtubeApiKey.trim();
+  }
+
+  if (input.clearYoutubeCookies) {
+    try {
+      if (fs.existsSync(COOKIES_FILE_PATH)) fs.unlinkSync(COOKIES_FILE_PATH);
+    } catch {
+      // ignore
+    }
+    next.YOUTUBE_COOKIES_BASE64 = "";
+    delete process.env.YOUTUBE_COOKIES_FILE;
+    process.env.YOUTUBE_COOKIES_BASE64 = "";
+  } else if (typeof input.youtubeCookies === "string" && input.youtubeCookies.trim().length > 0) {
+    let rawCookie = input.youtubeCookies.trim();
+    // Hỗ trợ dán cả Base64 lẫn text Netscape cookies.txt thuần
+    if (!rawCookie.includes("\t") && !rawCookie.includes("\n") && /^[A-Za-z0-9+/=\s]+$/.test(rawCookie)) {
+      try {
+        const decoded = Buffer.from(rawCookie.replace(/\s+/g, ""), "base64").toString("utf-8");
+        if (decoded.includes("\t") || decoded.includes("youtube.com")) {
+          rawCookie = decoded;
+        }
+      } catch {
+        // keep raw
+      }
+    }
+    fs.mkdirSync(path.dirname(COOKIES_FILE_PATH), { recursive: true });
+    fs.writeFileSync(COOKIES_FILE_PATH, rawCookie + "\n", "utf-8");
+    process.env.YOUTUBE_COOKIES_FILE = COOKIES_FILE_PATH;
+    const b64 = Buffer.from(rawCookie, "utf-8").toString("base64");
+    next.YOUTUBE_COOKIES_BASE64 = b64;
+    process.env.YOUTUBE_COOKIES_BASE64 = b64;
   }
 
   if (input.searchMode && VALID_SEARCH_MODES.includes(input.searchMode)) {

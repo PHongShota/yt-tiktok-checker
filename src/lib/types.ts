@@ -174,6 +174,8 @@ export interface AppSettingsPublic {
   apifyTokenSlots: ApifyTokenSlotPublic[];
   hasYoutubeApiKey: boolean;
   youtubeApiKeyMasked: string;
+  hasYoutubeCookies: boolean;
+  youtubeCookiesSource: "file" | "env" | "none";
   searchMode: SearchMode;
   earlyExit: boolean;
   useCache: boolean;
@@ -188,6 +190,8 @@ export interface AppSettingsInput {
   apifyTokenSlots?: ApifyTokenSlotInput[];
   youtubeApiKey?: string;
   clearYoutubeApiKey?: boolean;
+  youtubeCookies?: string;
+  clearYoutubeCookies?: boolean;
   searchMode?: SearchMode;
   earlyExit?: boolean;
   useCache?: boolean;

@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Check, ExternalLink, KeyRound, Loader2, Save, Trash2, X } from "lucide-react";
+import { Check, Copy, Cookie, ExternalLink, KeyRound, Loader2, Save, Trash2, Upload, X } from "lucide-react";
 import type { AppSettingsPublic, SearchMode } from "@/lib/types";
 
 interface SettingsModalProps {
@@ -53,6 +53,9 @@ export function SettingsModal({ open, settings, onClose, onSaved }: SettingsModa
   const [clearSerperKey, setClearSerperKey] = useState(false);
   const [youtubeApiKey, setYoutubeApiKey] = useState("");
   const [clearYoutubeApiKey, setClearYoutubeApiKey] = useState(false);
+  const [youtubeCookies, setYoutubeCookies] = useState("");
+  const [clearYoutubeCookies, setClearYoutubeCookies] = useState(false);
+  const [copiedCookiesB64, setCopiedCookiesB64] = useState(false);
   const [searchMode, setSearchMode] = useState<SearchMode>("apify");
   const [earlyExit, setEarlyExit] = useState(false);
   const [useCache, setUseCache] = useState(true);
@@ -70,6 +73,9 @@ export function SettingsModal({ open, settings, onClose, onSaved }: SettingsModa
       setClearSerperKey(false);
       setYoutubeApiKey("");
       setClearYoutubeApiKey(false);
+      setYoutubeCookies("");
+      setClearYoutubeCookies(false);
+      setCopiedCookiesB64(false);
       setSearchMode(settings.searchMode);
       setEarlyExit(settings.earlyExit);
       setUseCache(settings.useCache);
@@ -127,6 +133,8 @@ export function SettingsModal({ open, settings, onClose, onSaved }: SettingsModa
           clearSerperKey,
           youtubeApiKey: youtubeApiKey.trim() || undefined,
           clearYoutubeApiKey,
+          youtubeCookies: youtubeCookies.trim() || undefined,
+          clearYoutubeCookies,
           searchMode,
           earlyExit,
           useCache,
@@ -146,6 +154,8 @@ export function SettingsModal({ open, settings, onClose, onSaved }: SettingsModa
       setClearSerperKey(false);
       setYoutubeApiKey("");
       setClearYoutubeApiKey(false);
+      setYoutubeCookies("");
+      setClearYoutubeCookies(false);
       setMessage({ type: "ok", text: "Đã lưu vào file .env.local và kích hoạt xoay vòng key ngay!" });
     } catch (err) {
       setMessage({
@@ -525,6 +535,112 @@ export function SettingsModal({ open, settings, onClose, onSaved }: SettingsModa
                 </div>
               </div>
             </label>
+          </div>
+
+          {/* YouTube Cookies (Vượt chặn tải video trên Render) */}
+          <div className="space-y-2 rounded-xl border border-amber-500/25 bg-zinc-950/60 p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <Cookie className="h-4 w-4 text-amber-400" />
+                <label className="text-sm font-medium text-zinc-200">
+                  YOUTUBE_COOKIES (Vượt chặn tải video YouTube trên Render)
+                </label>
+              </div>
+              {settings?.hasYoutubeCookies && !clearYoutubeCookies ? (
+                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-300">
+                  <Check className="h-3 w-3" />
+                  Đã nạp ({settings.youtubeCookiesSource === "env" ? "Render ENV" : "data/cookies.txt"})
+                </span>
+              ) : (
+                <span className="rounded-full bg-zinc-800 px-2 py-0.5 text-[11px] text-zinc-400">
+                  Chưa có
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-200 hover:border-amber-400/60 hover:text-amber-200">
+                <Upload className="h-3.5 w-3.5" />
+                Chọn file cookies.txt
+                <input
+                  type="file"
+                  accept=".txt,text/plain"
+                  className="hidden"
+                  onChange={(ev) => {
+                    const file = ev.target.files?.[0];
+                    if (!file) return;
+                    const reader = new FileReader();
+                    reader.onload = () => {
+                      const txt = String(reader.result || "").trim();
+                      if (txt) {
+                        setYoutubeCookies(txt);
+                        setClearYoutubeCookies(false);
+                      }
+                    };
+                    reader.readAsText(file);
+                    ev.target.value = "";
+                  }}
+                />
+              </label>
+
+              {youtubeCookies.trim().length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    try {
+                      const bytes = new TextEncoder().encode(youtubeCookies.trim());
+                      let bin = "";
+                      bytes.forEach((b) => {
+                        bin += String.fromCharCode(b);
+                      });
+                      const b64 = btoa(bin);
+                      void navigator.clipboard.writeText(b64);
+                      setCopiedCookiesB64(true);
+                      setTimeout(() => setCopiedCookiesB64(false), 2500);
+                    } catch {
+                      // ignore
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-2.5 py-1.5 text-xs font-medium text-cyan-200 hover:bg-cyan-500/25"
+                >
+                  {copiedCookiesB64 ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                  {copiedCookiesB64 ? "Đã copy Base64!" : "Copy YOUTUBE_COOKIES_BASE64 cho Render"}
+                </button>
+              )}
+
+              {settings?.hasYoutubeCookies && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setClearYoutubeCookies((prev) => !prev);
+                    setYoutubeCookies("");
+                  }}
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs ${
+                    clearYoutubeCookies
+                      ? "border-rose-500/60 bg-rose-500/15 text-rose-200"
+                      : "border-zinc-700 text-zinc-400 hover:border-rose-500/50 hover:text-rose-300"
+                  }`}
+                >
+                  <Trash2 className="h-3 w-3" />
+                  {clearYoutubeCookies ? "Sẽ xóa khi bấm Lưu" : "Xóa cookies"}
+                </button>
+              )}
+            </div>
+
+            <textarea
+              rows={3}
+              value={youtubeCookies}
+              onChange={(e) => {
+                setYoutubeCookies(e.target.value);
+                if (e.target.value.trim()) setClearYoutubeCookies(false);
+              }}
+              placeholder="Dán nội dung file cookies.txt (Netscape) hoặc chuỗi Base64 vào đây rồi bấm Lưu..."
+              className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-[11px] text-zinc-200 placeholder:text-zinc-500 focus:border-amber-500 focus:outline-none"
+            />
+            <p className="text-[11px] leading-relaxed text-zinc-400">
+              Cách lấy nhanh (30s): Cài extension{" "}
+              <strong className="text-zinc-300">Get cookies.txt LOCALLY</strong> trên Chrome → mở tab ẩn danh đăng nhập 1 tài khoản YouTube phụ → vào <code className="rounded bg-zinc-800 px-1">youtube.com</code> bấm Export → chọn file ở trên rồi bấm <strong className="text-emerald-300">Lưu</strong> (chạy ngay) và bấm <strong className="text-cyan-300">Copy Base64</strong> dán vào biến <code className="rounded bg-zinc-800 px-1">YOUTUBE_COOKIES_BASE64</code> trên Render để giữ vĩnh viễn khi Render tự khởi động lại.
+            </p>
           </div>
 
           {message && (
