@@ -412,26 +412,29 @@ def build_ytdlp_strategies(platform: str, cookie_file: Optional[str]) -> List[Tu
     if platform == "youtube":
         strategies: List[Tuple[str, Dict[str, Any]]] = []
         if cookie_file:
-            # Ưu tiên giữ cookiefile xuyên suốt các client hỗ trợ cookie (default + tv_downgraded + web_safari)
+            # Ưu tiên giữ cookiefile xuyên suốt các client ổn định trên yt-dlp 2026
             strategies.append(("YouTube (Cookies)", {"cookiefile": cookie_file}))
             strategies.append((
                 "YouTube TV + Cookies",
                 {"cookiefile": cookie_file, "extractor_args": {"youtube": {"player_client": ["tv_downgraded", "web"]}}},
             ))
             strategies.append((
-                "YouTube Safari + Cookies",
-                {"cookiefile": cookie_file, "extractor_args": {"youtube": {"player_client": ["web_safari"]}}},
+                "YouTube Embedded + Cookies",
+                {"cookiefile": cookie_file, "extractor_args": {"youtube": {"player_client": ["web_embedded"]}}},
             ))
-        else:
-            strategies.append(("YouTube chuẩn", {}))
-        # Dự phòng không cookie (khi chạy local hoặc khi cookie hết hạn)
+        # Dự phòng không cookie (khi chạy local hoặc khi cookie đã bị xoay vòng)
+        strategies.append(("YouTube chuẩn", {}))
         strategies.append((
-            "YouTube Android VR / TV",
-            {"extractor_args": {"youtube": {"player_client": ["android_vr", "tv_embedded"]}}},
+            "YouTube TV / Web",
+            {"extractor_args": {"youtube": {"player_client": ["tv_downgraded", "web"]}}},
         ))
         strategies.append((
-            "YouTube iOS / Mobile",
-            {"extractor_args": {"youtube": {"player_client": ["ios", "mweb"]}}},
+            "YouTube Android VR",
+            {"extractor_args": {"youtube": {"player_client": ["android_vr"]}}},
+        ))
+        strategies.append((
+            "YouTube Embedded",
+            {"extractor_args": {"youtube": {"player_client": ["web_embedded"]}}},
         ))
         return strategies
 
@@ -442,6 +445,23 @@ def build_ytdlp_strategies(platform: str, cookie_file: Optional[str]) -> List[Tu
         ]
 
     return [("Mặc định", {})]
+
+
+def pick_most_relevant_error(errors: List[str], fallback: str) -> str:
+    for err in errors:
+        low = err.lower()
+        if (
+            "sign in to confirm" in low
+            or "confirm you're not a bot" in low
+            or "confirm you’re not a bot" in low
+            or "cookies are no longer valid" in low
+            or "private video" in low
+            or "video unavailable" in low
+            or "members-only" in low
+            or "age-restricted" in low
+        ):
+            return err
+    return errors[0] if errors else fallback
 
 
 def format_friendly_error(
@@ -478,6 +498,17 @@ def format_friendly_error(
         return (
             "YouTube yêu cầu xác minh đăng nhập (chống bot) với video/IP này. "
             "Hãy thêm file cookies.txt hoặc biến YOUTUBE_COOKIES để tải được video này."
+        )
+    if platform == "youtube" and "failed to extract any player response" in low:
+        if IS_RENDER:
+            return (
+                "YouTube đang chặn phản hồi tải video từ IP máy chủ Render (hoặc cookie YouTube đã hết hạn). "
+                "Hãy xuất lại cookies.txt mới từ Cửa sổ Ẩn danh (vào youtube.com/robots.txt rồi đóng ngay) "
+                "và cập nhật vào Cài đặt / YOUTUBE_COOKIES_BASE64, hoặc chạy tool trên máy tính (local)."
+            )
+        return (
+            "YouTube không trả về player response cho video này (có thể do giới hạn IP/cookie). "
+            "Hãy thử thêm cookies.txt mới trong Cài đặt hoặc thử lại sau vài giây."
         )
     if "private video" in low or "this video is private" in low:
         return "Video này đang để chế độ Riêng tư (Private), không thể tải."
@@ -620,7 +651,12 @@ def main() -> int:
         if quality != "audio":
             base_opts["merge_output_format"] = "mp4"
 
+    proxy_url = (os.environ.get("YOUTUBE_PROXY") or os.environ.get("HTTPS_PROXY") or "").strip()
+    if proxy_url:
+        base_opts["proxy"] = proxy_url
+
     strategies = build_ytdlp_strategies(platform, cookie_file)
+    all_errors: List[str] = []
     last_error = ""
 
     for idx, (label, extra_opts) in enumerate(strategies):
@@ -641,11 +677,13 @@ def main() -> int:
                 info = ydl.extract_info(url, download=True)
                 if not info:
                     last_error = "Không lấy được dữ liệu video từ đường link này."
+                    all_errors.append(last_error)
                     continue
 
                 final_path = find_downloaded_file(out_dir, info, ydl)
                 if not final_path or not os.path.isfile(final_path):
                     last_error = "File is larger than max-filesize or no output file produced."
+                    all_errors.append(last_error)
                     # Nếu bị giới hạn dung lượng -> thử hạ xuống 720p ở vòng tiếp theo
                     if quality in ("best", "1080p"):
                         base_opts["format"] = select_format_string("720p", has_ffmpeg, platform)
@@ -654,6 +692,7 @@ def main() -> int:
                 file_size = os.path.getsize(final_path)
                 if file_size <= 0:
                     last_error = "File tải về bị rỗng (0 byte)."
+                    all_errors.append(last_error)
                     continue
 
                 ext = os.path.splitext(final_path)[1].lstrip(".").lower() or "mp4"
@@ -686,6 +725,7 @@ def main() -> int:
                 return 0
         except Exception as exc:
             last_error = str(exc).strip()
+            all_errors.append(last_error)
             low_err = last_error.lower()
             # Lỗi video riêng tư / đã xóa -> dừng ngay không cần retry
             if "private video" in low_err or "this video has been removed" in low_err:
@@ -703,7 +743,7 @@ def main() -> int:
     emit({
         "type": "error",
         "error": format_friendly_error(
-            last_error,
+            pick_most_relevant_error(all_errors, last_error),
             platform,
             has_cookies=bool(cookie_file),
             cookies_invalid=capture_logger.cookies_invalid,

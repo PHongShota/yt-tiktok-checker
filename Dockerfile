@@ -17,9 +17,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-# Cài Python dependencies trước để tận dụng Docker layer cache
+# Cài Python dependencies trước để tận dụng Docker layer cache (tự động nâng cấp yt-dlp mới nhất)
 COPY scripts/requirements.txt ./scripts/requirements.txt
-RUN pip3 install --no-cache-dir --break-system-packages -r scripts/requirements.txt
+RUN pip3 install --no-cache-dir --break-system-packages --upgrade -r scripts/requirements.txt \
+  && python3 -m yt_dlp --version
 
 # Cài Node dependencies
 COPY package.json package-lock.json* ./

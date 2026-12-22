@@ -516,24 +516,29 @@ def build_strategies(platform: str, cookie_file: Optional[str]) -> List[Tuple[st
     if platform == "youtube":
         strategies: List[Tuple[str, Dict[str, Any]]] = []
         if cookie_file:
+            # Ưu tiên giữ cookiefile xuyên suốt các client hỗ trợ cookie ổn định trên yt-dlp 2026
             strategies.append(("YouTube (Cookies)", {"cookiefile": cookie_file}))
             strategies.append((
                 "YouTube TV + Cookies",
                 {"cookiefile": cookie_file, "extractor_args": {"youtube": {"player_client": ["tv_downgraded", "web"]}}},
             ))
             strategies.append((
-                "YouTube Safari + Cookies",
-                {"cookiefile": cookie_file, "extractor_args": {"youtube": {"player_client": ["web_safari"]}}},
+                "YouTube Embedded + Cookies",
+                {"cookiefile": cookie_file, "extractor_args": {"youtube": {"player_client": ["web_embedded"]}}},
             ))
-        else:
-            strategies.append(("YouTube chuẩn", {}))
+        # Dự phòng không cookie (khi chạy local hoặc khi cookie đã bị xoay vòng)
+        strategies.append(("YouTube chuẩn", {}))
         strategies.append((
-            "YouTube Android VR / TV",
-            {"extractor_args": {"youtube": {"player_client": ["android_vr", "tv_embedded"]}}},
+            "YouTube TV / Web",
+            {"extractor_args": {"youtube": {"player_client": ["tv_downgraded", "web"]}}},
         ))
         strategies.append((
-            "YouTube iOS / Mobile",
-            {"extractor_args": {"youtube": {"player_client": ["ios", "mweb"]}}},
+            "YouTube Android VR",
+            {"extractor_args": {"youtube": {"player_client": ["android_vr"]}}},
+        ))
+        strategies.append((
+            "YouTube Embedded",
+            {"extractor_args": {"youtube": {"player_client": ["web_embedded"]}}},
         ))
         return strategies
 
@@ -544,6 +549,24 @@ def build_strategies(platform: str, cookie_file: Optional[str]) -> List[Tuple[st
         ]
 
     return [("Mặc định", {})]
+
+
+def pick_most_relevant_error(errors: List[str], fallback: str) -> str:
+    """Không để lỗi phụ từ fallback cuối (vd: Failed to extract any player response) che mất lỗi gốc (bot/cookie)."""
+    for err in errors:
+        low = err.lower()
+        if (
+            "sign in to confirm" in low
+            or "confirm you're not a bot" in low
+            or "confirm you’re not a bot" in low
+            or "cookies are no longer valid" in low
+            or "private video" in low
+            or "video unavailable" in low
+            or "members-only" in low
+            or "age-restricted" in low
+        ):
+            return err
+    return errors[0] if errors else fallback
 
 
 def format_friendly_error(
@@ -567,15 +590,28 @@ def format_friendly_error(
     ):
         if has_cookies:
             return (
-                "YouTube từ chối cookie hiện tại trên IP Render. Hãy xuất lại cookies.txt từ Cửa sổ Ẩn danh "
+                "YouTube từ chối cookie hiện tại trên IP Render (cookie có thể đã hết hạn hoặc bị xoay vòng). "
+                "Hãy xuất lại cookies.txt từ Cửa sổ Ẩn danh (vào youtube.com/robots.txt rồi đóng ngay cửa sổ ẩn danh) "
                 "và cập nhật lại trong Cài đặt / YOUTUBE_COOKIES_BASE64."
             )
         if IS_RENDER:
             return (
                 "YouTube đang chặn IP máy chủ cloud (Render) yêu cầu xác minh không phải bot. "
-                "Hãy thêm YOUTUBE_COOKIES_BASE64 trên Render (hoặc nạp cookies.txt trong Cài đặt)."
+                "Hãy thêm YOUTUBE_COOKIES_BASE64 trên Render (hoặc nạp cookies.txt trong Cài đặt), "
+                "hoặc chạy app trên máy tính (local) để tải bình thường."
             )
         return "YouTube yêu cầu xác minh đăng nhập với video/IP này. Hãy thêm cookies.txt."
+    if platform == "youtube" and "failed to extract any player response" in low:
+        if IS_RENDER:
+            return (
+                "YouTube đang chặn phản hồi tải video từ IP máy chủ Render (hoặc cookie YouTube đã hết hạn). "
+                "Hãy cập nhật lại cookies.txt mới (xuất từ Cửa sổ Ẩn danh → youtube.com/robots.txt rồi đóng ngay) "
+                "vào Cài đặt / YOUTUBE_COOKIES_BASE64, hoặc chạy tool trên máy tính (local)."
+            )
+        return (
+            "YouTube không trả về player response cho video này (có thể bị giới hạn IP/cookie). "
+            "Hãy thử thêm cookies.txt mới trong Cài đặt hoặc thử lại sau vài giây."
+        )
     if "private video" in low or "this video is private" in low:
         return "Video này đang ở chế độ Riêng tư (Private), không thể tải."
     if "video unavailable" in low or "not available" in low:
@@ -607,16 +643,20 @@ def main() -> int:
     tmp_dir = tempfile.mkdtemp(prefix="yt_resolve_")
     try:
         cookie_file = resolve_cookies_file(tmp_dir)
+        proxy_url = (os.environ.get("YOUTUBE_PROXY") or os.environ.get("HTTPS_PROXY") or "").strip()
         base_opts: Dict[str, Any] = {
             "quiet": True,
             "no_warnings": False,
             "skip_download": True,
             "noplaylist": True,
+            "ignore_no_formats_error": True,
             "socket_timeout": 15,
             "retries": 1,
             "logger": capture_logger,
             "http_headers": {"User-Agent": USER_AGENT},
         }
+        if proxy_url:
+            base_opts["proxy"] = proxy_url
         # Chỉ dùng remote_components khi chưa cài sẵn yt-dlp-ejs local (tránh tải GitHub chậm)
         if not has_local_ejs():
             base_opts["remote_components"] = ["ejs:github"]
@@ -626,6 +666,7 @@ def main() -> int:
             base_opts["js_runtimes"] = {"node": {}}
 
         strategies = build_strategies(platform, cookie_file)
+        all_errors: List[str] = []
         last_error = ""
 
         for _label, extra_opts in strategies:
@@ -635,11 +676,13 @@ def main() -> int:
                     info = ydl.extract_info(url, download=False)
                 if not info or not isinstance(info, dict):
                     last_error = "Không lấy được thông tin video."
+                    all_errors.append(last_error)
                     continue
 
                 formats = build_curated_formats(info, platform, has_ffmpeg)
                 if not formats:
                     last_error = "Không tìm thấy định dạng tải trực tiếp phù hợp."
+                    all_errors.append(last_error)
                     continue
 
                 emit_json({
@@ -656,6 +699,7 @@ def main() -> int:
                 return 0
             except Exception as exc:
                 last_error = str(exc).strip()
+                all_errors.append(last_error)
                 low_err = last_error.lower()
                 if "private video" in low_err or "this video has been removed" in low_err:
                     break
@@ -664,7 +708,7 @@ def main() -> int:
         emit_json({
             "ok": False,
             "error": format_friendly_error(
-                last_error,
+                pick_most_relevant_error(all_errors, last_error),
                 platform,
                 has_cookies=bool(cookie_file),
                 cookies_invalid=capture_logger.cookies_invalid,

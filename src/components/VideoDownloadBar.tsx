@@ -272,13 +272,17 @@ export function VideoDownloadBar({
           setStatusText("");
           return;
         }
-        // Nếu lỗi nặng (video private / photo TikTok / xóa) -> hiện lỗi ngay, không cần chạy fallback
+        // Nếu lỗi nặng (video private / photo TikTok / xóa / chặn IP Render / Cookie hết hạn) -> hiện lỗi ngay, không chờ fallback
         const msg = err instanceof Error ? err.message : "";
         if (
           msg.includes("Riêng tư") ||
           msg.includes("không khả dụng") ||
           msg.includes("/photo/") ||
-          msg.includes("Cookie YouTube")
+          msg.includes("Cookie YouTube") ||
+          msg.includes("cookie") ||
+          msg.includes("chặn IP") ||
+          msg.includes("chặn phản hồi") ||
+          msg.includes("xác minh")
         ) {
           setStatus("error");
           setErrorMsg(msg);
