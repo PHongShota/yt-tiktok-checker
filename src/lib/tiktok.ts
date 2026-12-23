@@ -11,6 +11,7 @@ export type ExtractedTikTokContent =
       transcript: string;
       caption: string;
       duration: number;
+      thumbnailUrl?: string | null;
     }
   | {
       method: "audio_gemini";
@@ -20,10 +21,12 @@ export type ExtractedTikTokContent =
       fileSize: number;
       caption: string;
       duration: number;
+      thumbnailUrl?: string | null;
     }
   | {
       method: "failed";
       error: string;
+      thumbnailUrl?: string | null;
     }
   | {
       method: "none";
@@ -74,7 +77,7 @@ export async function extractTikTokContent(url: string): Promise<ExtractedTikTok
 
   try {
     const { stdout } = await execFileAsync(pythonBin, [scriptPath, url], {
-      timeout: 20_000,
+      timeout: 35_000,
       maxBuffer: 2 * 1024 * 1024,
       env: {
         ...process.env,

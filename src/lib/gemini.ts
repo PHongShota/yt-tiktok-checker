@@ -978,17 +978,17 @@ async function deepVerifySingleMatch(
   }
 
   // Vòng 1 siêu tốc (~1-2s): Tận dụng link phụ đề Apify + ảnh bìa coverUrl (KHÔNG cần spawn Python/yt-dlp!)
-  const [apifySubtitle, coverInline] = await Promise.all([
+  let [apifySubtitle, coverInline] = await Promise.all([
     fetchApifySubtitleText(match.subtitleUrl),
     fetchCoverImageInlineData(match.coverUrl),
   ]);
 
   let extracted: Awaited<ReturnType<typeof extractTikTokContent>> | null = null;
-  // Nếu ở chế độ fastOnly (Vòng 1): chỉ chạy yt-dlp khi KHÔNG có phụ đề lẫn KHÔNG có ảnh bìa!
-  // Nếu đã có coverInline hoặc apifySubtitle -> bỏ qua yt-dlp ở Vòng 1 để trả kết quả cực nhanh (~1.5s)!
-  if (!apifySubtitle && (!fastOnly || !coverInline)) {
-    if (!fastOnly) {
-      extracted = await extractTikTokContent(match.url);
+  if (!apifySubtitle && !fastOnly) {
+    extracted = await extractTikTokContent(match.url);
+    // Nếu Serper không có sẵn coverUrl nhưng extract_tiktok.py trả về thumbnailUrl -> lấy thêm ảnh bìa để Gemini vừa nghe audio vừa OCR chữ trên video!
+    if (!coverInline && extracted && "thumbnailUrl" in extracted && extracted.thumbnailUrl) {
+      coverInline = await fetchCoverImageInlineData(extracted.thumbnailUrl);
     }
   }
 
@@ -1102,28 +1102,40 @@ ${effectiveSubtitle.slice(0, 5000)}
       };
     }
 
-    // Fallback Multimodal 1: gửi file video/audio nhẹ (<= 8MB) cho Gemini vừa nghe lời thoại vừa đọc chữ in trên khung hình
+    // Fallback Multimodal 1: gửi file video/audio nhẹ (<= 10MB video hoặc MP3 nén ~700KB + ảnh bìa OCR) cho Gemini vừa nghe lời thoại vừa đọc chữ trên khung hình
     if (extracted?.method === "audio_gemini") {
       try {
         const fileBuf = fs.readFileSync(extracted.mediaPath);
         const base64Data = fileBuf.toString("base64");
 
+        const isAudioOnly = extracted.mimeType.startsWith("audio/");
         const prompt = `${sharedInstructions}
 
-Hãy NGHE kỹ lời thoại VÀ ĐỌC KỸ chữ in trên khung hình video trong file media TikTok đính kèm rồi đối chiếu trực tiếp với video YouTube gốc ở trên!`;
+${
+  isAudioOnly
+    ? "Hãy NGHE kỹ lời thoại trong file âm thanh TikTok đính kèm" +
+      (coverInline ? " VÀ ĐỌC KỸ chữ tiêu đề/Part in trên ảnh bìa khung hình đính kèm" : "") +
+      " rồi đối chiếu trực tiếp với video YouTube gốc ở trên!"
+    : "Hãy NGHE kỹ lời thoại VÀ ĐỌC KỸ chữ in trên khung hình video trong file media TikTok đính kèm rồi đối chiếu trực tiếp với video YouTube gốc ở trên!"
+}`;
+
+        const parts: Array<{ inlineData: { mimeType: string; data: string } } | string> = [
+          {
+            inlineData: {
+              mimeType: extracted.mimeType,
+              data: base64Data,
+            },
+          },
+        ];
+        if (isAudioOnly && coverInline) {
+          parts.push({ inlineData: coverInline });
+        }
+        parts.push(prompt);
 
         const res = await callWithModelFallback(ai, (model) =>
           ai.models.generateContent({
             model,
-            contents: [
-              {
-                inlineData: {
-                  mimeType: extracted.mimeType,
-                  data: base64Data,
-                },
-              },
-              prompt,
-            ],
+            contents: parts,
             config: {
               temperature: 0.1,
               responseMimeType: "application/json",
@@ -1276,45 +1288,65 @@ export async function deepVerifyTopTikTokMatches(
     }
   };
 
-  // VÒNG 1 SIÊU TỐC (~1.5s): Chạy song song toàn bộ Top 5 chỉ bằng ảnh bìa OCR + phụ đề Apify (0 tải .mp4!)
+  // VÒNG 1 SIÊU TỐC (~1.5s): Chỉ chạy nhanh với các clip ĐÃ CÓ sẵn ảnh bìa (coverUrl) hoặc phụ đề Apify (subtitleUrl)
+  // (Tránh gắn nhãn FAILED giả lên các clip từ Serper vốn không có coverUrl trước khi Vòng 2 trích xuất thực sự!)
   const priorScores = new Map<number, number>();
-  await Promise.all(
-    targetIndices.map(async (idx) => {
-      const item = updated[idx];
-      priorScores.set(idx, item.matchScore);
-      const dv = await deepVerifySingleMatch(ai, youtube, summaryVi, item, { fastOnly: true });
-      applyVerdict(item, dv);
-    })
-  );
+  for (const idx of targetIndices) {
+    priorScores.set(idx, updated[idx].matchScore);
+  }
 
-  // EARLY-STOP: Nếu Vòng 1 đã bắt dính ít nhất 1 clip EXACT_REUP -> dừng ngay, không tải .mp4 tốn 15-25s nữa!
+  const stage1Indices = targetIndices.filter((idx) => {
+    const item = updated[idx];
+    return Boolean(item.coverUrl || item.subtitleUrl);
+  });
+
+  if (stage1Indices.length > 0) {
+    await Promise.all(
+      stage1Indices.map(async (idx) => {
+        const item = updated[idx];
+        const dv = await deepVerifySingleMatch(ai, youtube, summaryVi, item, { fastOnly: true });
+        applyVerdict(item, dv);
+      })
+    );
+  }
+
+  // EARLY-STOP: Nếu Vòng 1 đã bắt dính ít nhất 1 clip EXACT_REUP -> dừng ngay, không tải media nặng nữa!
   const foundExactInStage1 = targetIndices.some(
     (idx) => updated[idx].deepVerify?.verdict === "EXACT_REUP"
   );
 
   if (!foundExactInStage1) {
-    // VÒNG 2 (Tối đa 2 clip nghi ngờ cao nhất chưa rõ sau Vòng 1): mới tải audio/video nhẹ bằng yt-dlp
-    const stage2Indices = targetIndices
-      .filter((idx) => {
-        const item = updated[idx];
-        const v = item.deepVerify?.verdict;
-        if (v === "EXACT_REUP" || v === "SCRIPT_COPY" || v === "UNRELATED") return false;
-        if (item.deepVerify?.method === "subtitle") return false;
-        const prior = priorScores.get(idx) ?? 0;
-        return v === "FAILED" || prior >= 75 || Boolean(item.isRecentReupTrack);
-      })
-      .slice(0, 2);
+    // VÒNG 2: Tải phụ đề / audio nhẹ (hoặc nén MP3 + ảnh bìa) cho các clip chưa soi được ở Vòng 1.
+    // Khi chạy qua Serper (stage1Indices rỗng -> không có ảnh bìa sẵn), soi đủ cả Top N (tối đa 5 clip, chạy song song 3 luồng)
+    // thay vì cắt ngang ở 2 clip khiến clip #3-#5 bị gắn nhãn lỗi!
+    const stage2Candidates = targetIndices.filter((idx) => {
+      const item = updated[idx];
+      const v = item.deepVerify?.verdict;
+      if (v === "EXACT_REUP" || v === "SCRIPT_COPY" || v === "UNRELATED") return false;
+      if (item.deepVerify?.method === "subtitle") return false;
+      if (!v) return true; // Chưa chạy Vòng 1 (VD kết quả từ Serper)
+      const prior = priorScores.get(idx) ?? 0;
+      return v === "FAILED" || prior >= 75 || Boolean(item.isRecentReupTrack);
+    });
+
+    const stage2Limit = stage1Indices.length === 0 ? topN : 3;
+    const stage2Indices = stage2Candidates.slice(0, stage2Limit);
 
     if (stage2Indices.length > 0) {
-      await Promise.all(
-        stage2Indices.map(async (idx) => {
+      const CONCURRENCY = 3;
+      let cursor = 0;
+      const workers = Array.from({ length: Math.min(CONCURRENCY, stage2Indices.length) }, async () => {
+        while (cursor < stage2Indices.length) {
+          const idx = stage2Indices[cursor++];
           const item = updated[idx];
           const dv = await deepVerifySingleMatch(ai, youtube, summaryVi, item, { fastOnly: false });
-          if (dv.verdict !== "FAILED") {
+          // Chỉ ghi đè nếu chưa có kết quả Vòng 1 hợp lệ hoặc Vòng 2 có kết quả cụ thể hơn
+          if (dv.verdict !== "FAILED" || !item.deepVerify || item.deepVerify.verdict === "FAILED") {
             applyVerdict(item, dv);
           }
-        })
-      );
+        }
+      });
+      await Promise.all(workers);
     }
   }
 
