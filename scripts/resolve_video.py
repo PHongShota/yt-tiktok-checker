@@ -196,6 +196,82 @@ def is_direct_http_format(fmt: Dict[str, Any]) -> bool:
     return proto in ("", "http", "https")
 
 
+def is_hls_format(fmt: Dict[str, Any]) -> bool:
+    url = str(fmt.get("url") or "")
+    proto = str(fmt.get("protocol") or "").lower()
+    if not url.startswith(("http://", "https://")):
+        return False
+    return ("m3u8" in proto) or (".m3u8" in url.lower()) or ("manifest.googlevideo.com" in url.lower())
+
+
+def probe_direct_url_ok(url: str, headers: Dict[str, str]) -> bool:
+    """Kiểm tra nhanh (~150ms) xem URL HTTPS có vượt qua tường 403 (1MB PO-Token wall của VISIONOS) hay không."""
+    try:
+        req = urllib.request.Request(url, headers={**headers, "Range": "bytes=0-1572863"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status in (200, 206)
+    except Exception:
+        return False
+
+
+def pick_best_hls_audio(formats: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    candidates = [
+        f
+        for f in formats
+        if is_hls_format(f)
+        and f.get("vcodec") in (None, "none")
+        and str(f.get("format_id") or "") not in ("", "sb0", "sb1", "sb2", "sb3")
+    ]
+    if not candidates:
+        return None
+
+    def score(f: Dict[str, Any]) -> Tuple[int, float]:
+        fid = str(f.get("format_id") or "")
+        # YouTube HLS AAC: 234 (high ~128k) > 233 (low ~48k)
+        prefer = 2 if fid == "234" else (1 if fid == "233" else 0)
+        abr = float(f.get("abr") or f.get("tbr") or 0)
+        return (prefer, abr)
+
+    candidates.sort(key=score, reverse=True)
+    return candidates[0]
+
+
+def pick_best_hls_video_for_height(
+    formats: List[Dict[str, Any]],
+    target_height: int,
+    exact: bool = True,
+) -> Optional[Dict[str, Any]]:
+    candidates = []
+    for f in formats:
+        if not is_hls_format(f):
+            continue
+        if f.get("vcodec") in (None, "none"):
+            continue
+        h = f.get("height")
+        if not isinstance(h, (int, float)) or h <= 0:
+            continue
+        h_int = int(h)
+        if exact:
+            if abs(h_int - target_height) > 40:
+                continue
+        else:
+            if h_int > target_height + 40:
+                continue
+        candidates.append(f)
+    if not candidates:
+        return None
+
+    def score(f: Dict[str, Any]) -> Tuple[int, int, float]:
+        vcodec = str(f.get("vcodec") or "").lower()
+        is_h264 = 2 if vcodec.startswith("avc1") else 0
+        fps = int(f.get("fps") or 0)
+        tbr = float(f.get("tbr") or f.get("vbr") or 0)
+        return (is_h264, min(fps, 60), tbr)
+
+    candidates.sort(key=score, reverse=True)
+    return candidates[0]
+
+
 def estimate_size(fmt: Dict[str, Any], duration: float) -> int:
     for key in ("filesize", "filesize_approx"):
         val = fmt.get(key)
@@ -332,6 +408,19 @@ def build_curated_formats(
     curated: List[Dict[str, Any]] = []
     progs = pick_progressive_formats(raw_formats)
     best_audio = pick_best_audio_m4a(raw_formats)
+    hls_audio = pick_best_hls_audio(raw_formats) if platform == "youtube" else None
+    audio_is_hls = False
+
+    # Kiểm tra tường 403 1MB trên YouTube (vd client c=VISIONOS) -> tự động chuyển audio sang HLS 234 siêu ổn định!
+    if platform == "youtube" and has_ffmpeg:
+        if best_audio and hls_audio:
+            a_hdrs = clean_headers(best_audio.get("http_headers") or info.get("http_headers"))
+            if not probe_direct_url_ok(best_audio["url"], a_hdrs):
+                best_audio = hls_audio
+                audio_is_hls = True
+        elif not best_audio and hls_audio:
+            best_audio = hls_audio
+            audio_is_hls = True
 
     if platform == "youtube":
         # 1. Các mức chất lượng video: 1080p, 720p, 480p, 360p
@@ -342,6 +431,9 @@ def build_curated_formats(
                 for bucket in (1080, 720, 480, 360):
                     if abs(h - bucket) <= 40 and bucket not in prog_by_height:
                         prog_by_height[bucket] = p
+
+        # Kiểm tra nhanh 1 lần xem video HTTPS 1080p/720p có bị 403 wall không
+        https_video_blocked: Optional[bool] = None
 
         for target_h, q_key, label in (
             (1080, "1080p", "1080p Full HD (MP4)"),
@@ -371,9 +463,23 @@ def build_curated_formats(
                 })
                 continue
 
-            # Nếu có ffmpeg + audio m4a -> ghép DASH on-the-fly (0 MB ổ đĩa)
+            # Nếu có ffmpeg + audio -> ghép DASH/HLS on-the-fly (0 MB ổ đĩa)
             if has_ffmpeg and best_audio and target_h >= 480:
                 vid = pick_best_video_for_height(raw_formats, target_h, exact=True)
+                hls_vid = pick_best_hls_video_for_height(raw_formats, target_h, exact=True)
+                video_is_hls = False
+
+                if vid and hls_vid:
+                    if https_video_blocked is None:
+                        v_hdrs = clean_headers(vid.get("http_headers") or info.get("http_headers"))
+                        https_video_blocked = not probe_direct_url_ok(vid["url"], v_hdrs)
+                    if https_video_blocked:
+                        vid = hls_vid
+                        video_is_hls = True
+                elif not vid and hls_vid:
+                    vid = hls_vid
+                    video_is_hls = True
+
                 if vid:
                     v_size = estimate_size(vid, duration)
                     a_size = estimate_size(best_audio, duration)
@@ -388,6 +494,10 @@ def build_curated_formats(
                         "mode": "ffmpeg_pipe",
                         "videoUrl": vid["url"],
                         "audioUrl": best_audio["url"],
+                        "videoIsHls": video_is_hls,
+                        "audioIsHls": audio_is_hls,
+                        "videoFallbackUrl": hls_vid["url"] if (hls_vid and not video_is_hls) else None,
+                        "audioFallbackUrl": hls_audio["url"] if (hls_audio and not audio_is_hls) else None,
                         "headers": clean_headers(vid.get("http_headers") or info.get("http_headers")),
                         "audioHeaders": clean_headers(best_audio.get("http_headers") or info.get("http_headers")),
                         "videoSize": v_size,
@@ -400,6 +510,11 @@ def build_curated_formats(
         # Nếu video YouTube gốc có độ phân giải lạ (ví dụ video dọc Shorts 1920x1080 hoặc 540p) mà chưa bắt được 1080/720/480
         if not curated and has_ffmpeg and best_audio:
             vid = pick_best_video_for_height(raw_formats, 1080, exact=False)
+            hls_vid = pick_best_hls_video_for_height(raw_formats, 1080, exact=False)
+            video_is_hls = False
+            if not vid and hls_vid:
+                vid = hls_vid
+                video_is_hls = True
             if vid:
                 h_actual = int(vid.get("height") or 720)
                 v_size = estimate_size(vid, duration)
@@ -415,6 +530,10 @@ def build_curated_formats(
                     "mode": "ffmpeg_pipe",
                     "videoUrl": vid["url"],
                     "audioUrl": best_audio["url"],
+                    "videoIsHls": video_is_hls,
+                    "audioIsHls": audio_is_hls,
+                    "videoFallbackUrl": hls_vid["url"] if (hls_vid and not video_is_hls) else None,
+                    "audioFallbackUrl": hls_audio["url"] if (hls_audio and not audio_is_hls) else None,
                     "headers": clean_headers(vid.get("http_headers") or info.get("http_headers")),
                     "audioHeaders": clean_headers(best_audio.get("http_headers") or info.get("http_headers")),
                     "videoSize": v_size,
@@ -424,7 +543,7 @@ def build_curated_formats(
                     "acodec": best_audio.get("acodec"),
                 })
 
-        # 2. Luôn thêm tùy chọn Audio M4A stream thẳng (tải siêu nhanh <2s)
+        # 2. Luôn thêm tùy chọn Audio M4A (stream thẳng hoặc ghép HLS AAC on-the-fly nếu bị tường 403)
         if best_audio:
             a_ext = "m4a" if str(best_audio.get("ext") or "").lower() in ("m4a", "mp4") else str(best_audio.get("ext") or "m4a")
             curated.append({
@@ -435,9 +554,12 @@ def build_curated_formats(
                 "ext": a_ext,
                 "fileSize": estimate_size(best_audio, duration),
                 "fileName": f"{safe_title}{suffix}.{a_ext}",
-                "mode": "direct_proxy",
+                "mode": "ffmpeg_pipe" if audio_is_hls else "direct_proxy",
                 "videoUrl": best_audio["url"],
                 "audioUrl": None,
+                "videoIsHls": audio_is_hls,
+                "audioIsHls": audio_is_hls,
+                "audioFallbackUrl": hls_audio["url"] if (hls_audio and not audio_is_hls) else None,
                 "headers": clean_headers(best_audio.get("http_headers") or info.get("http_headers")),
                 "fps": None,
                 "vcodec": "none",

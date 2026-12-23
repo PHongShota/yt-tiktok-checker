@@ -425,6 +425,10 @@ def build_ytdlp_strategies(platform: str, cookie_file: Optional[str]) -> List[Tu
         # Dự phòng không cookie (khi chạy local hoặc khi cookie đã bị xoay vòng)
         strategies.append(("YouTube chuẩn", {}))
         strategies.append((
+            "YouTube HLS (chống 403)",
+            {"_prefer_hls": True},
+        ))
+        strategies.append((
             "YouTube TV / Web",
             {"extractor_args": {"youtube": {"player_client": ["tv_downgraded", "web"]}}},
         ))
@@ -667,7 +671,19 @@ def main() -> int:
                 "stage": "info",
                 "message": f"Đang thử phương thức dự phòng ({idx + 1}/{len(strategies)}: {label})...",
             })
-        ydl_opts = {**base_opts, **extra_opts}
+        prefer_hls = bool(extra_opts.get("_prefer_hls"))
+        clean_extra = {k: v for k, v in extra_opts.items() if not k.startswith("_")}
+        ydl_opts = {**base_opts, **clean_extra}
+        if platform == "youtube" and prefer_hls:
+            if quality == "audio":
+                ydl_opts["format"] = "ba[protocol^=m3u8]/bestaudio/best"
+            elif has_ffmpeg:
+                h_cap = 480 if quality == "480p" else (720 if quality == "720p" else 1080)
+                ydl_opts["format"] = (
+                    f"bv*[height<={h_cap}][vcodec^=avc1]+ba[protocol^=m3u8]/"
+                    f"bv*[height<={h_cap}][protocol^=m3u8]+ba[protocol^=m3u8]/"
+                    f"b[height<={h_cap}][ext=mp4]/best"
+                )
         # Nếu lần cuối của YouTube vẫn lỗi format -> hạ format xuống progressive/best an toàn hơn
         if platform == "youtube" and idx == len(strategies) - 1 and quality != "audio":
             ydl_opts["format"] = "b[height<=720][ext=mp4]/b[ext=mp4]/b/best"

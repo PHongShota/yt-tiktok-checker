@@ -35,10 +35,14 @@ export async function GET(req: Request) {
   const mimeType = guessMimeType(fmt.ext);
 
   try {
-    if (fmt.mode === "ffmpeg_pipe" && fmt.audioUrl) {
+    if (fmt.mode === "ffmpeg_pipe") {
       return await createFfmpegPipeResponse({
         videoUrl: fmt.videoUrl,
         audioUrl: fmt.audioUrl,
+        videoIsHls: fmt.videoIsHls,
+        audioIsHls: fmt.audioIsHls,
+        videoFallbackUrl: fmt.videoFallbackUrl,
+        audioFallbackUrl: fmt.audioFallbackUrl,
         videoHeaders: fmt.headers,
         audioHeaders: fmt.audioHeaders ?? fmt.headers,
         fileName: fmt.fileName,
@@ -47,14 +51,30 @@ export async function GET(req: Request) {
       });
     }
 
-    return await createDirectProxyResponse({
-      url: fmt.videoUrl,
-      headers: fmt.headers,
-      fileName: fmt.fileName,
-      mimeType,
-      rangeHeader: req.headers.get("range"),
-      signal: req.signal,
-    });
+    try {
+      return await createDirectProxyResponse({
+        url: fmt.videoUrl,
+        headers: fmt.headers,
+        fileName: fmt.fileName,
+        mimeType,
+        rangeHeader: req.headers.get("range"),
+        signal: req.signal,
+      });
+    } catch (directErr) {
+      if (!req.signal.aborted && fmt.audioFallbackUrl) {
+        return await createFfmpegPipeResponse({
+          videoUrl: fmt.audioFallbackUrl,
+          audioUrl: null,
+          videoIsHls: true,
+          audioIsHls: true,
+          videoHeaders: fmt.headers,
+          fileName: fmt.fileName,
+          mimeType,
+          signal: req.signal,
+        });
+      }
+      throw directErr;
+    }
   } catch (err) {
     if (req.signal.aborted) {
       return new Response(null, { status: 499 });

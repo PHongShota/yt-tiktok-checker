@@ -519,14 +519,15 @@ async function handleLoopbackRequest(
 }
 
 /**
- * Ghép Video + Audio DASH trực tiếp on-the-fly bằng FFmpeg `-c copy` và đẩy thẳng ra HTTP response.
- * - Không lưu ổ đĩa (0 MB disk).
- * - Không đợi server tải xong 100% (trình duyệt bắt đầu nhận file sau ~1-2 giây).
- * - Video/Audio được nạp vào FFmpeg qua proxy đa kết nối cục bộ -> vượt giới hạn tốc độ 1 luồng của YouTube.
+ * Ghép Video + Audio DASH/HLS trực tiếp on-the-fly bằng FFmpeg `-c copy` và đẩy thẳng ra HTTP response.
+ * - Hỗ trợ cả HTTPS (qua proxy đa kết nối 6 luồng cục bộ) lẫn HLS (.m3u8) để vượt tường 403 của YouTube.
+ * - Tự động thử lại bằng nguồn dự phòng HLS nếu nguồn HTTPS gặp 403 lúc khởi tạo.
  */
-export async function createFfmpegPipeResponse(params: {
+async function runSingleFfmpegPipeAttempt(params: {
   videoUrl: string;
-  audioUrl: string;
+  audioUrl: string | null;
+  videoIsHls?: boolean;
+  audioIsHls?: boolean;
   videoHeaders?: Record<string, string>;
   audioHeaders?: Record<string, string>;
   fileName: string;
@@ -538,66 +539,92 @@ export async function createFfmpegPipeResponse(params: {
     throw new Error("Máy chủ chưa cài ffmpeg để ghép video HD trực tiếp.");
   }
 
+  const audioOnly = !params.audioUrl;
+  const needLoopbackVideo = !audioOnly && !params.videoIsHls;
+  const needLoopbackAudio = Boolean(params.audioUrl) && !params.audioIsHls;
+  const needLoopback = needLoopbackVideo || needLoopbackAudio;
+
   const secret = crypto.randomBytes(12).toString("hex");
   const masterAbort = new AbortController();
 
-  const videoSource: LoopbackSource = {
-    url: params.videoUrl,
-    headers: sanitizeUpstreamHeaders(params.videoHeaders),
-    concurrency: VIDEO_CONCURRENCY,
-  };
-  const audioSource: LoopbackSource = {
-    url: params.audioUrl,
-    headers: sanitizeUpstreamHeaders(params.audioHeaders ?? params.videoHeaders),
-    concurrency: AUDIO_CONCURRENCY,
-  };
+  let server: http.Server | null = null;
+  let port = 0;
 
-  const server = http.createServer((req, res) => {
-    if (req.url === `/${secret}/video`) {
-      void handleLoopbackRequest(req, res, videoSource, masterAbort);
-      return;
+  if (needLoopback) {
+    const videoSource: LoopbackSource = {
+      url: params.videoUrl,
+      headers: sanitizeUpstreamHeaders(params.videoHeaders),
+      concurrency: VIDEO_CONCURRENCY,
+    };
+    const audioSource: LoopbackSource = {
+      url: params.audioUrl || params.videoUrl,
+      headers: sanitizeUpstreamHeaders(params.audioHeaders ?? params.videoHeaders),
+      concurrency: AUDIO_CONCURRENCY,
+    };
+
+    server = http.createServer((req, res) => {
+      if (req.url === `/${secret}/video`) {
+        void handleLoopbackRequest(req, res, videoSource, masterAbort);
+        return;
+      }
+      if (req.url === `/${secret}/audio`) {
+        void handleLoopbackRequest(req, res, audioSource, masterAbort);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      server!.once("error", reject);
+      server!.listen(0, "127.0.0.1", () => resolve());
+    });
+
+    const addr = server.address();
+    if (!addr || typeof addr === "string") {
+      server.close();
+      throw new Error("Không thể mở cổng nội bộ cho FFmpeg stream.");
     }
-    if (req.url === `/${secret}/audio`) {
-      void handleLoopbackRequest(req, res, audioSource, masterAbort);
-      return;
-    }
-    res.writeHead(404);
-    res.end();
-  });
-
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => resolve());
-  });
-
-  const addr = server.address();
-  if (!addr || typeof addr === "string") {
-    server.close();
-    throw new Error("Không thể mở cổng nội bộ cho FFmpeg stream.");
+    port = addr.port;
   }
 
-  const port = addr.port;
-  const ffmpegArgs = [
-    "-hide_banner",
-    "-loglevel",
-    "error",
-    "-nostdin",
-    "-i",
-    `http://127.0.0.1:${port}/${secret}/video`,
-    "-i",
-    `http://127.0.0.1:${port}/${secret}/audio`,
-    "-map",
-    "0:v:0",
-    "-map",
-    "1:a:0",
-    "-c",
-    "copy",
-    "-movflags",
-    "frag_keyframe+empty_moov+default_base_moof",
-    "-f",
-    "mp4",
-    "pipe:1",
-  ];
+  const ffmpegArgs = ["-hide_banner", "-loglevel", "error", "-nostdin"];
+
+  if (audioOnly) {
+    // Audio-only HLS (m3u8 AAC -> M4A fragmented stream)
+    ffmpegArgs.push(
+      "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "3",
+      "-i", params.videoUrl,
+      "-vn",
+      "-c:a", "copy",
+      "-bsf:a", "aac_adtstoasc",
+      "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+      "-f", "mp4",
+      "pipe:1"
+    );
+  } else {
+    if (params.videoIsHls) {
+      ffmpegArgs.push("-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "3", "-i", params.videoUrl);
+    } else {
+      ffmpegArgs.push("-i", `http://127.0.0.1:${port}/${secret}/video`);
+    }
+
+    if (params.audioIsHls) {
+      ffmpegArgs.push("-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "3", "-i", params.audioUrl!);
+    } else {
+      ffmpegArgs.push("-i", `http://127.0.0.1:${port}/${secret}/audio`);
+    }
+
+    ffmpegArgs.push("-map", "0:v:0", "-map", "1:a:0", "-c", "copy");
+    if (params.audioIsHls) {
+      ffmpegArgs.push("-bsf:a", "aac_adtstoasc");
+    }
+    ffmpegArgs.push(
+      "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+      "-f", "mp4",
+      "pipe:1"
+    );
+  }
 
   const child = spawn(ffmpegBin, ffmpegArgs, {
     stdio: ["ignore", "pipe", "pipe"],
@@ -615,7 +642,7 @@ export async function createFfmpegPipeResponse(params: {
       // ignore
     }
     try {
-      server.close();
+      server?.close();
     } catch {
       // ignore
     }
@@ -679,7 +706,6 @@ export async function createFfmpegPipeResponse(params: {
         if (streamEnded) return;
         try {
           controller.enqueue(new Uint8Array(chunk));
-          // Backpressure: tạm dừng đọc stdout nếu trình duyệt nhận chậm hơn FFmpeg
           if ((controller.desiredSize ?? 1) <= 0) {
             child.stdout.pause();
           }
@@ -752,4 +778,34 @@ export async function createFfmpegPipeResponse(params: {
       "X-Accel-Buffering": "no",
     },
   });
+}
+
+export async function createFfmpegPipeResponse(params: {
+  videoUrl: string;
+  audioUrl: string | null;
+  videoIsHls?: boolean;
+  audioIsHls?: boolean;
+  videoFallbackUrl?: string | null;
+  audioFallbackUrl?: string | null;
+  videoHeaders?: Record<string, string>;
+  audioHeaders?: Record<string, string>;
+  fileName: string;
+  mimeType: string;
+  signal?: AbortSignal;
+}): Promise<Response> {
+  try {
+    return await runSingleFfmpegPipeAttempt(params);
+  } catch (err) {
+    if (params.signal?.aborted) throw err;
+    const hasFallback = Boolean(params.videoFallbackUrl || params.audioFallbackUrl);
+    if (!hasFallback) throw err;
+    // Tự động chuyển sang luồng dự phòng HLS (.m3u8) nếu HTTPS bị YouTube 403!
+    return await runSingleFfmpegPipeAttempt({
+      ...params,
+      videoUrl: params.videoFallbackUrl || params.videoUrl,
+      videoIsHls: params.videoFallbackUrl ? true : params.videoIsHls,
+      audioUrl: params.audioUrl ? (params.audioFallbackUrl || params.audioUrl) : null,
+      audioIsHls: params.audioFallbackUrl ? true : params.audioIsHls,
+    });
+  }
 }

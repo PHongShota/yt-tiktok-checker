@@ -23,6 +23,10 @@ export interface ResolvedFormatInternal {
   mode: DownloadStreamMode;
   videoUrl: string;
   audioUrl: string | null;
+  videoIsHls?: boolean;
+  audioIsHls?: boolean;
+  videoFallbackUrl?: string | null;
+  audioFallbackUrl?: string | null;
   headers: Record<string, string>;
   audioHeaders?: Record<string, string>;
   videoSize?: number;
