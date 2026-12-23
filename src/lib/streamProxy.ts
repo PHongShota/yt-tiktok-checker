@@ -7,9 +7,13 @@ import path from "node:path";
 const DEFAULT_USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36";
 
-const CHUNK_SIZE = 1536 * 1024; // 1.5MB mỗi chunk: tận dụng burst đầu mỗi Range request của YouTube & nhẹ RAM (~9MB)
-const VIDEO_CONCURRENCY = 6; // 6 kết nối song song -> vượt throttle YouTube gấp 6-8 lần
-const AUDIO_CONCURRENCY = 3;
+const IS_RENDER = Boolean(process.env.RENDER || process.env.RENDER_EXTERNAL_URL);
+
+const CHUNK_SIZE = (IS_RENDER ? 1536 : 2048) * 1024; // 2MB/chunk local (1.5MB Render) -> max băng thông cáp quang
+const VIDEO_CONCURRENCY = IS_RENDER ? 6 : 12;        // 12 kết nối song song local -> vượt throttle YouTube tối đa
+const AUDIO_CONCURRENCY = IS_RENDER ? 3 : 6;
+const HLS_VIDEO_PREFETCH = IS_RENDER ? 5 : 10;       // Cửa sổ prefetch HLS song song vừa ngưỡng không chạm 401 YouTube
+const HLS_AUDIO_PREFETCH = IS_RENDER ? 3 : 6;
 
 export function buildContentDisposition(fileName: string): string {
   const asciiFallback =
@@ -336,6 +340,201 @@ interface LoopbackSource {
   concurrency: number;
 }
 
+interface HlsPrefetchPool {
+  playlistText: string;
+  segments: string[];
+  getSegment: (idx: number) => Promise<Uint8Array>;
+  clear: () => void;
+}
+
+interface HlsRatePacer {
+  pace: () => Promise<void>;
+  onRateLimited: (attempt: number) => void;
+}
+
+function createHlsRatePacer(initialGapMs: number): HlsRatePacer {
+  let nextSlotMs = Date.now();
+  let minGapMs = initialGapMs;
+  let rateLimitUntil = 0;
+
+  return {
+    async pace() {
+      const now = Date.now();
+      const target = Math.max(now, nextSlotMs, rateLimitUntil);
+      nextSlotMs = target + minGapMs;
+      const wait = target - now;
+      if (wait > 0) {
+        await new Promise((r) => setTimeout(r, wait));
+      }
+    },
+    onRateLimited(attempt: number) {
+      minGapMs = Math.min(180, minGapMs + 20);
+      const backoff = Math.min(3500, 600 * (attempt + 1));
+      rateLimitUntil = Math.max(rateLimitUntil, Date.now() + backoff);
+    },
+  };
+}
+
+async function fetchUrlBufferWithRetry(
+  url: string,
+  headers: Record<string, string>,
+  signal: AbortSignal,
+  pacer: HlsRatePacer,
+  retries = 7
+): Promise<Uint8Array> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    if (signal.aborted) throw new Error("Aborted");
+    try {
+      await pacer.pace();
+      if (signal.aborted) throw new Error("Aborted");
+      const res = await fetch(url, {
+        headers,
+        signal,
+        redirect: "follow",
+      });
+      if (res.ok) {
+        return new Uint8Array(await res.arrayBuffer());
+      }
+      if (res.status === 401 || res.status === 429 || res.status === 503) {
+        pacer.onRateLimited(attempt);
+        lastErr = new Error(`HTTP ${res.status}`);
+        if (attempt === retries) throw lastErr;
+        continue;
+      }
+      throw new Error(`HTTP ${res.status}`);
+    } catch (err) {
+      lastErr = err;
+      if (signal.aborted || attempt === retries) throw lastErr;
+      await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
+    }
+  }
+  throw lastErr ?? new Error("Segment fetch failed");
+}
+
+/**
+ * Tạo bộ Prefetch HLS đa luồng có bộ điều nhịp (Token-Bucket Pacer) chống lỗi 401 YouTube:
+ * - Đọc file .m3u8 gốc của YouTube 1 lần, viết lại các URL segment trỏ về localhost (127.0.0.1).
+ * - Tải song song có điều nhịp để đạt tốc độ cao (~8-15 MB/s) mà KHÔNG bị YouTube cắt 401 giữa chừng!
+ * - Xóa ngay buffer của segment vừa gửi xong để giữ RAM luôn gọn nhẹ (<25MB).
+ */
+async function createHlsPrefetchPool(
+  playlistUrl: string,
+  headers: Record<string, string>,
+  localBasePrefix: string,
+  concurrency: number,
+  pacer: HlsRatePacer,
+  signal: AbortSignal
+): Promise<HlsPrefetchPool | null> {
+  const res = await fetch(playlistUrl, {
+    headers,
+    signal,
+    redirect: "follow",
+  });
+  if (!res.ok) {
+    throw new Error(`Không tải được playlist HLS (HTTP ${res.status})`);
+  }
+  const rawText = await res.text();
+  const lines = rawText.split(/\r?\n/);
+
+  // Nếu là master playlist (chứa #EXT-X-STREAM-INF) thì không rewrite, để FFmpeg tự đọc
+  if (lines.some((l) => l.trim().startsWith("#EXT-X-STREAM-INF"))) {
+    return null;
+  }
+
+  const segments: string[] = [];
+  const rewrittenLines: string[] = [];
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) {
+      rewrittenLines.push(rawLine);
+      continue;
+    }
+    if (line.startsWith("#")) {
+      // Rewrite URI trong #EXT-X-MAP hoặc #EXT-X-KEY nếu có (đảm bảo URL tuyệt đối)
+      if (line.startsWith("#EXT-X-MAP:") && line.includes('URI="')) {
+        const replaced = line.replace(/URI="([^"]+)"/, (_m, uri: string) => {
+          try {
+            return `URI="${new URL(uri, playlistUrl).toString()}"`;
+          } catch {
+            return `URI="${uri}"`;
+          }
+        });
+        rewrittenLines.push(replaced);
+      } else {
+        rewrittenLines.push(rawLine);
+      }
+      continue;
+    }
+
+    let absUrl = line;
+    try {
+      absUrl = new URL(line, playlistUrl).toString();
+    } catch {
+      // keep raw
+    }
+    const idx = segments.length;
+    segments.push(absUrl);
+    rewrittenLines.push(`${localBasePrefix}/${idx}`);
+  }
+
+  if (segments.length === 0) {
+    return null;
+  }
+
+  const cache = new Map<number, Promise<Uint8Array>>();
+  let highWaterConsumed = -1;
+
+  const scheduleFrom = (startIdx: number) => {
+    if (signal.aborted) return;
+    const limit = Math.min(segments.length, startIdx + concurrency);
+    for (let i = Math.max(0, startIdx); i < limit; i++) {
+      if (i <= highWaterConsumed || cache.has(i)) continue;
+      const p = fetchUrlBufferWithRetry(segments[i], headers, signal, pacer, 7);
+      p.catch(() => {});
+      cache.set(i, p);
+    }
+  };
+
+  // Prefetch ngay loạt segment đầu tiên (0..concurrency-1) trong lúc FFmpeg đang khởi động!
+  scheduleFrom(0);
+
+  return {
+    playlistText: rewrittenLines.join("\n") + "\n",
+    segments,
+    async getSegment(idx: number): Promise<Uint8Array> {
+      if (idx < 0 || idx >= segments.length) {
+        throw new Error(`Segment index out of bounds: ${idx}`);
+      }
+      let p = cache.get(idx);
+      if (!p) {
+        p = fetchUrlBufferWithRetry(segments[idx], headers, signal, pacer, 7);
+        p.catch(() => {});
+        cache.set(idx, p);
+      }
+      // Trượt cửa sổ prefetch sang các segment kế tiếp ngay lập tức
+      scheduleFrom(idx + 1);
+      const buf = await p;
+      // Giải phóng RAM ngay khi đã giao cho FFmpeg
+      cache.delete(idx);
+      if (idx > highWaterConsumed) {
+        highWaterConsumed = idx;
+      }
+      for (const oldKey of cache.keys()) {
+        if (oldKey < idx) {
+          cache.delete(oldKey);
+        }
+      }
+      scheduleFrom(idx + 1);
+      return buf;
+    },
+    clear() {
+      cache.clear();
+    },
+  };
+}
+
 /**
  * Phục vụ 1 yêu cầu từ FFmpeg cục bộ trên 127.0.0.1 với cơ chế prefetch song song.
  * Hỗ trợ đầy đủ HEAD, Range seek (đọc moov atom), và stream tốc độ cao không tốn ổ đĩa.
@@ -540,61 +739,177 @@ async function runSingleFfmpegPipeAttempt(params: {
   }
 
   const audioOnly = !params.audioUrl;
-  const needLoopbackVideo = !audioOnly && !params.videoIsHls;
-  const needLoopbackAudio = Boolean(params.audioUrl) && !params.audioIsHls;
-  const needLoopback = needLoopbackVideo || needLoopbackAudio;
+  const videoHeaders = sanitizeUpstreamHeaders(params.videoHeaders);
+  const audioHeaders = sanitizeUpstreamHeaders(params.audioHeaders ?? params.videoHeaders);
 
   const secret = crypto.randomBytes(12).toString("hex");
   const masterAbort = new AbortController();
 
-  let server: http.Server | null = null;
-  let port = 0;
+  const videoSource: LoopbackSource = {
+    url: params.videoUrl,
+    headers: videoHeaders,
+    concurrency: VIDEO_CONCURRENCY,
+  };
+  const audioSource: LoopbackSource = {
+    url: params.audioUrl || params.videoUrl,
+    headers: audioHeaders,
+    concurrency: AUDIO_CONCURRENCY,
+  };
 
-  if (needLoopback) {
-    const videoSource: LoopbackSource = {
-      url: params.videoUrl,
-      headers: sanitizeUpstreamHeaders(params.videoHeaders),
-      concurrency: VIDEO_CONCURRENCY,
-    };
-    const audioSource: LoopbackSource = {
-      url: params.audioUrl || params.videoUrl,
-      headers: sanitizeUpstreamHeaders(params.audioHeaders ?? params.videoHeaders),
-      concurrency: AUDIO_CONCURRENCY,
-    };
+  let videoHlsPool: HlsPrefetchPool | null = null;
+  let audioHlsPool: HlsPrefetchPool | null = null;
 
-    server = http.createServer((req, res) => {
-      if (req.url === `/${secret}/video`) {
-        void handleLoopbackRequest(req, res, videoSource, masterAbort);
-        return;
-      }
-      if (req.url === `/${secret}/audio`) {
-        void handleLoopbackRequest(req, res, audioSource, masterAbort);
-        return;
-      }
-      res.writeHead(404);
-      res.end();
-    });
-
-    await new Promise<void>((resolve, reject) => {
-      server!.once("error", reject);
-      server!.listen(0, "127.0.0.1", () => resolve());
-    });
-
-    const addr = server.address();
-    if (!addr || typeof addr === "string") {
-      server.close();
-      throw new Error("Không thể mở cổng nội bộ cho FFmpeg stream.");
+  const server = http.createServer((req, res) => {
+    const reqUrl = req.url || "";
+    if (reqUrl === `/${secret}/video`) {
+      void handleLoopbackRequest(req, res, videoSource, masterAbort);
+      return;
     }
-    port = addr.port;
+    if (reqUrl === `/${secret}/audio`) {
+      void handleLoopbackRequest(req, res, audioSource, masterAbort);
+      return;
+    }
+    if (reqUrl === `/${secret}/video.m3u8` && videoHlsPool) {
+      res.writeHead(200, {
+        "Content-Type": "application/vnd.apple.mpegurl",
+        "Content-Length": String(Buffer.byteLength(videoHlsPool.playlistText, "utf-8")),
+      });
+      res.end(videoHlsPool.playlistText);
+      return;
+    }
+    if (reqUrl === `/${secret}/audio.m3u8` && audioHlsPool) {
+      res.writeHead(200, {
+        "Content-Type": "application/vnd.apple.mpegurl",
+        "Content-Length": String(Buffer.byteLength(audioHlsPool.playlistText, "utf-8")),
+      });
+      res.end(audioHlsPool.playlistText);
+      return;
+    }
+    const vsegMatch = reqUrl.match(new RegExp(`^/${secret}/vseg/(\\d+)$`));
+    if (vsegMatch && videoHlsPool) {
+      const idx = Number(vsegMatch[1]);
+      void videoHlsPool
+        .getSegment(idx)
+        .then((buf) => {
+          if (res.destroyed) return;
+          res.writeHead(200, {
+            "Content-Type": "application/octet-stream",
+            "Content-Length": String(buf.byteLength),
+          });
+          res.end(buf);
+        })
+        .catch(() => {
+          if (!res.headersSent && !res.destroyed) res.writeHead(502);
+          if (!res.destroyed) res.end();
+        });
+      return;
+    }
+    const asegMatch = reqUrl.match(new RegExp(`^/${secret}/aseg/(\\d+)$`));
+    if (asegMatch && audioHlsPool) {
+      const idx = Number(asegMatch[1]);
+      void audioHlsPool
+        .getSegment(idx)
+        .then((buf) => {
+          if (res.destroyed) return;
+          res.writeHead(200, {
+            "Content-Type": "application/octet-stream",
+            "Content-Length": String(buf.byteLength),
+          });
+          res.end(buf);
+        })
+        .catch(() => {
+          if (!res.headersSent && !res.destroyed) res.writeHead(502);
+          if (!res.destroyed) res.end();
+        });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve());
+  });
+
+  const addr = server.address();
+  if (!addr || typeof addr === "string") {
+    server.close();
+    throw new Error("Không thể mở cổng nội bộ cho FFmpeg stream.");
+  }
+  const port = addr.port;
+
+  // Khởi tạo song song các pool HLS Prefetch dùng chung 1 bộ điều nhịp (Token-Bucket Pacer) chống YouTube 401!
+  const hlsPacer = createHlsRatePacer(IS_RENDER ? 55 : 28);
+  try {
+    const initTasks: Array<Promise<void>> = [];
+    if (audioOnly && params.videoIsHls) {
+      initTasks.push(
+        createHlsPrefetchPool(
+          params.videoUrl,
+          videoHeaders,
+          `http://127.0.0.1:${port}/${secret}/vseg`,
+          HLS_AUDIO_PREFETCH,
+          hlsPacer,
+          masterAbort.signal
+        ).then((pool) => {
+          videoHlsPool = pool;
+        })
+      );
+    } else {
+      if (params.videoIsHls) {
+        initTasks.push(
+          createHlsPrefetchPool(
+            params.videoUrl,
+            videoHeaders,
+            `http://127.0.0.1:${port}/${secret}/vseg`,
+            HLS_VIDEO_PREFETCH,
+            hlsPacer,
+            masterAbort.signal
+          ).then((pool) => {
+            videoHlsPool = pool;
+          })
+        );
+      }
+      if (params.audioUrl && params.audioIsHls) {
+        initTasks.push(
+          createHlsPrefetchPool(
+            params.audioUrl,
+            audioHeaders,
+            `http://127.0.0.1:${port}/${secret}/aseg`,
+            HLS_AUDIO_PREFETCH,
+            hlsPacer,
+            masterAbort.signal
+          ).then((pool) => {
+            audioHlsPool = pool;
+          })
+        );
+      }
+    }
+    if (initTasks.length > 0) {
+      await Promise.all(initTasks);
+    }
+  } catch (err) {
+    masterAbort.abort();
+    server.close();
+    throw err;
   }
 
   const ffmpegArgs = ["-hide_banner", "-loglevel", "error", "-nostdin"];
 
   if (audioOnly) {
-    // Audio-only HLS (m3u8 AAC -> M4A fragmented stream)
+    if (videoHlsPool) {
+      ffmpegArgs.push(
+        "-http_persistent", "1",
+        "-i", `http://127.0.0.1:${port}/${secret}/video.m3u8`
+      );
+    } else {
+      ffmpegArgs.push(
+        "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "3",
+        "-i", params.videoUrl
+      );
+    }
     ffmpegArgs.push(
-      "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "3",
-      "-i", params.videoUrl,
       "-vn",
       "-c:a", "copy",
       "-bsf:a", "aac_adtstoasc",
@@ -604,13 +919,21 @@ async function runSingleFfmpegPipeAttempt(params: {
     );
   } else {
     if (params.videoIsHls) {
-      ffmpegArgs.push("-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "3", "-i", params.videoUrl);
+      if (videoHlsPool) {
+        ffmpegArgs.push("-http_persistent", "1", "-i", `http://127.0.0.1:${port}/${secret}/video.m3u8`);
+      } else {
+        ffmpegArgs.push("-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "3", "-i", params.videoUrl);
+      }
     } else {
       ffmpegArgs.push("-i", `http://127.0.0.1:${port}/${secret}/video`);
     }
 
     if (params.audioIsHls) {
-      ffmpegArgs.push("-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "3", "-i", params.audioUrl!);
+      if (audioHlsPool) {
+        ffmpegArgs.push("-http_persistent", "1", "-i", `http://127.0.0.1:${port}/${secret}/audio.m3u8`);
+      } else {
+        ffmpegArgs.push("-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "3", "-i", params.audioUrl!);
+      }
     } else {
       ffmpegArgs.push("-i", `http://127.0.0.1:${port}/${secret}/audio`);
     }
@@ -635,6 +958,8 @@ async function runSingleFfmpegPipeAttempt(params: {
     if (cleaned) return;
     cleaned = true;
     masterAbort.abort();
+    videoHlsPool?.clear();
+    audioHlsPool?.clear();
     params.signal?.removeEventListener("abort", onAbort);
     try {
       if (!child.killed) child.kill();
@@ -642,7 +967,7 @@ async function runSingleFfmpegPipeAttempt(params: {
       // ignore
     }
     try {
-      server?.close();
+      server.close();
     } catch {
       // ignore
     }

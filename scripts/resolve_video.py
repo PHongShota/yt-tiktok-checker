@@ -204,12 +204,24 @@ def is_hls_format(fmt: Dict[str, Any]) -> bool:
     return ("m3u8" in proto) or (".m3u8" in url.lower()) or ("manifest.googlevideo.com" in url.lower())
 
 
-def probe_direct_url_ok(url: str, headers: Dict[str, str]) -> bool:
-    """Kiểm tra nhanh (~150ms) xem URL HTTPS có vượt qua tường 403 (1MB PO-Token wall của VISIONOS) hay không."""
+def probe_direct_url_ok(url: str, headers: Dict[str, str], expected_size: int = 0) -> bool:
+    """
+    Kiểm tra nhanh (~150ms) xem URL HTTPS có truy cập được TOÀN BỘ file không (tránh bẫy 403 ở 1MB audio / 20MB video của c=VISIONOS).
+    Thăm dò trực tiếp ở cuối file (tail byte) khi biết filesize, hoặc ở mốc 1.5MB nếu chưa rõ dung lượng.
+    """
     try:
-        req = urllib.request.Request(url, headers={**headers, "Range": "bytes=0-1572863"})
+        if expected_size and expected_size > 200_000:
+            start = max(0, int(expected_size) - 65536)
+            end = int(expected_size) - 1
+        else:
+            start = 0
+            end = 1572863
+        req = urllib.request.Request(url, headers={**headers, "Range": f"bytes={start}-{end}"})
         with urllib.request.urlopen(req, timeout=5) as resp:
-            return resp.status in (200, 206)
+            if resp.status not in (200, 206):
+                return False
+            resp.read(4096)
+            return True
     except Exception:
         return False
 
@@ -225,12 +237,16 @@ def pick_best_hls_audio(formats: List[Dict[str, Any]]) -> Optional[Dict[str, Any
     if not candidates:
         return None
 
-    def score(f: Dict[str, Any]) -> Tuple[int, float]:
+    def score(f: Dict[str, Any]) -> Tuple[int, int, int, int, float]:
         fid = str(f.get("format_id") or "")
+        base_fid = fid.split("-")[0]
+        lang_pref = int(f.get("language_preference") or 0)
+        note = str(f.get("format_note") or "").lower()
+        is_orig = 1 if (lang_pref >= 0 and ("original" in note or "dubbed" not in note)) else 0
         # YouTube HLS AAC: 234 (high ~128k) > 233 (low ~48k)
-        prefer = 2 if fid == "234" else (1 if fid == "233" else 0)
+        prefer = 2 if base_fid == "234" else (1 if base_fid == "233" else 0)
         abr = float(f.get("abr") or f.get("tbr") or 0)
-        return (prefer, abr)
+        return (1 if lang_pref >= 0 else 0, lang_pref, is_orig, prefer, abr)
 
     candidates.sort(key=score, reverse=True)
     return candidates[0]
@@ -310,10 +326,11 @@ def pick_best_audio_m4a(formats: List[Dict[str, Any]]) -> Optional[Dict[str, Any
     if not candidates:
         return None
 
-    def score(f: Dict[str, Any]) -> Tuple[int, int, int, float]:
+    def score(f: Dict[str, Any]) -> Tuple[int, int, int, int, int, float]:
         ext = str(f.get("ext") or "").lower()
         acodec = str(f.get("acodec") or "").lower()
         is_m4a = 1 if (ext == "m4a" or acodec.startswith("mp4a")) else 0
+        lang_pref = int(f.get("language_preference") or 0)
         # Ưu tiên stereo (<=2 kênh) để tương thích 100% CapCut/Premiere/điện thoại và nhẹ hơn 5.1 surround
         ch = f.get("audio_channels")
         is_stereo = 1 if (not isinstance(ch, (int, float)) or ch <= 2) else 0
@@ -321,7 +338,7 @@ def pick_best_audio_m4a(formats: List[Dict[str, Any]]) -> Optional[Dict[str, Any
         note = str(f.get("format_note") or "").lower()
         is_original = 1 if ("original" in note or "dubbed" not in note) else 0
         abr = float(f.get("abr") or f.get("tbr") or 0)
-        return (is_m4a, is_original, is_stereo, abr)
+        return (1 if lang_pref >= 0 else 0, lang_pref, is_m4a, is_original, is_stereo, abr)
 
     candidates.sort(key=score, reverse=True)
     return candidates[0]
@@ -411,11 +428,12 @@ def build_curated_formats(
     hls_audio = pick_best_hls_audio(raw_formats) if platform == "youtube" else None
     audio_is_hls = False
 
-    # Kiểm tra tường 403 1MB trên YouTube (vd client c=VISIONOS) -> tự động chuyển audio sang HLS 234 siêu ổn định!
+    # Kiểm tra tường 403 ở cuối file trên YouTube (vd client c=VISIONOS) -> tự động chuyển audio sang HLS 234 siêu ổn định!
     if platform == "youtube" and has_ffmpeg:
         if best_audio and hls_audio:
             a_hdrs = clean_headers(best_audio.get("http_headers") or info.get("http_headers"))
-            if not probe_direct_url_ok(best_audio["url"], a_hdrs):
+            a_expected = int(best_audio.get("filesize") or best_audio.get("filesize_approx") or 0)
+            if not probe_direct_url_ok(best_audio["url"], a_hdrs, a_expected):
                 best_audio = hls_audio
                 audio_is_hls = True
         elif not best_audio and hls_audio:
@@ -472,7 +490,8 @@ def build_curated_formats(
                 if vid and hls_vid:
                     if https_video_blocked is None:
                         v_hdrs = clean_headers(vid.get("http_headers") or info.get("http_headers"))
-                        https_video_blocked = not probe_direct_url_ok(vid["url"], v_hdrs)
+                        v_expected = int(vid.get("filesize") or vid.get("filesize_approx") or 0)
+                        https_video_blocked = not probe_direct_url_ok(vid["url"], v_hdrs, v_expected)
                     if https_video_blocked:
                         vid = hls_vid
                         video_is_hls = True
@@ -787,9 +806,14 @@ def main() -> int:
         started_ts = time.monotonic()
         soft_deadline_sec = 32.0 if IS_RENDER else 42.0
 
+        fallback_payload: Optional[Dict[str, Any]] = None
+
         for idx, (_label, extra_opts) in enumerate(strategies):
             if idx > 0 and (time.monotonic() - started_ts) >= soft_deadline_sec:
                 break
+            # Nếu đã có kết quả HLS dự phòng, chỉ thử thêm tối đa 1 strategy không cookie (TVHTML5) để săn link HTTPS 206 siêu tốc!
+            if fallback_payload is not None and "cookiefile" in extra_opts:
+                continue
             # Nếu strategy 1 đã báo cookie hết hạn/xoay vòng -> bỏ qua luôn các strategy cookie còn lại
             if idx > 0 and capture_logger.cookies_invalid and "cookiefile" in extra_opts:
                 continue
@@ -808,7 +832,7 @@ def main() -> int:
                     all_errors.append(last_error)
                     continue
 
-                emit_json({
+                payload = {
                     "ok": True,
                     "title": str(info.get("title") or info.get("id") or "video").strip(),
                     "id": str(info.get("id") or "").strip(),
@@ -818,7 +842,28 @@ def main() -> int:
                     "uploader": info.get("uploader") or info.get("channel") or None,
                     "hasFfmpeg": has_ffmpeg,
                     "formats": formats,
-                })
+                }
+
+                # Trên máy local: nếu strategy cookie bị YouTube 403 HTTPS -> phải dùng HLS, hãy thử nhanh thêm YouTube chuẩn (TVHTML5 không cookie)
+                # vì TVHTML5 thường trả về trực tiếp HTTPS 137 + 140 không 403 (tải nhanh gấp 5-10x so với HLS!).
+                primary_vid = next((f for f in formats if f.get("quality") in ("1080p", "720p", "best")), None)
+                is_hls_fallback = bool(primary_vid and (primary_vid.get("videoIsHls") or primary_vid.get("audioIsHls")))
+                if (
+                    platform == "youtube"
+                    and not IS_RENDER
+                    and is_hls_fallback
+                    and "cookiefile" in extra_opts
+                    and fallback_payload is None
+                ):
+                    fallback_payload = payload
+                    continue
+
+                # Nếu đã có fallback_payload và vòng thử không cookie này KHÔNG tốt hơn (vẫn HLS) -> dùng lại fallback_payload
+                if fallback_payload is not None and is_hls_fallback:
+                    emit_json(fallback_payload)
+                    return 0
+
+                emit_json(payload)
                 return 0
             except Exception as exc:
                 last_error = str(exc).strip()
@@ -827,6 +872,10 @@ def main() -> int:
                 if "private video" in low_err or "this video has been removed" in low_err:
                     break
                 continue
+
+        if fallback_payload is not None:
+            emit_json(fallback_payload)
+            return 0
 
         emit_json({
             "ok": False,
