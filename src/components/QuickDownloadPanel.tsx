@@ -16,6 +16,7 @@ import {
   Zap,
 } from "lucide-react";
 import type { DownloadQuality, PublicDownloadFormat, ResolvedVideoInfo } from "@/lib/types";
+import { TopCommentsPanel } from "./TopCommentsPanel";
 import {
   formatDurationShort,
   formatFileSize,
@@ -231,6 +232,17 @@ export function QuickDownloadPanel() {
           </button>
         )}
       </form>
+
+      {/* Nút Xuất Top Comments ngay khi dán link YouTube */}
+      {/(?:youtube\.com|youtu\.be)/i.test(resolvedInfo?.url || urlInput) && (
+        <div className="mt-3">
+          <TopCommentsPanel
+            url={resolvedInfo?.url || urlInput}
+            title={resolvedInfo?.title}
+            compact
+          />
+        </div>
+      )}
 
       {/* Trạng thái đang phân tích (1-2s) */}
       {resolving && (

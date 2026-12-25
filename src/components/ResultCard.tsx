@@ -21,6 +21,7 @@ import {
 import type { CheckResult } from "@/lib/types";
 import { KeywordLayersPanel } from "./KeywordLayersPanel";
 import { TikTokMatchesList } from "./TikTokMatchesList";
+import { TopCommentsPanel } from "./TopCommentsPanel";
 import { VideoDownloadBar } from "./VideoDownloadBar";
 
 interface ResultCardProps {
@@ -269,6 +270,9 @@ export function ResultCard({ result, isRunning, onRecheck }: ResultCardProps) {
           variant="card"
           label="Tải video YouTube này về máy"
         />
+
+        {/* Xuất Top 150–200 Comments nhiều like nhất (ưu tiên mốc MM:SS, bỏ replies) */}
+        <TopCommentsPanel url={youtube.url} title={youtube.title} />
 
         {/* Red / Yellow Warning Banner */}
         {trafficLight.warningNote && (
