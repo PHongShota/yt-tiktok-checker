@@ -71,11 +71,32 @@ function isModelMarkedUnavailable(ai: GoogleGenAI, model: string): boolean {
   return true;
 }
 
-type GeminiErrorKind = "not_found" | "quota" | "overloaded" | "other";
+type GeminiErrorKind = "not_found" | "quota" | "overloaded" | "timeout" | "other";
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`TIMEOUT: ${label} quá thời gian chờ (${Math.round(ms / 1000)}s).`));
+    }, ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
 
 function classifyGeminiError(err: unknown): { kind: GeminiErrorKind; message: string } {
   const message = err instanceof Error ? err.message : String(err);
   const lower = message.toLowerCase();
+  if (message.startsWith("TIMEOUT:") || lower.includes("etimedout") || lower.includes("aborted")) {
+    return { kind: "timeout", message };
+  }
   if (
     message.includes("404") ||
     message.includes("NOT_FOUND") ||
@@ -143,7 +164,11 @@ async function discoverLiveFlashModels(ai: GoogleGenAI): Promise<string[]> {
   }
 
   try {
-    const pager = await ai.models.list({ config: { pageSize: 100 } });
+    const pager = await withTimeout(
+      ai.models.list({ config: { pageSize: 100 } }),
+      8_000,
+      "Gemini models.list"
+    );
     const found: string[] = [];
     let scanned = 0;
 
@@ -205,15 +230,22 @@ async function withRetry<T>(fn: () => Promise<T>, maxRetries = 1): Promise<T> {
 
 async function callWithModelFallback<T>(
   ai: GoogleGenAI,
-  runner: (model: string) => Promise<T>
+  runner: (model: string) => Promise<T>,
+  options?: { timeoutMs?: number; maxModels?: number }
 ): Promise<T> {
+  const perCallTimeoutMs = options?.timeoutMs ?? 25_000;
+  const maxModels = options?.maxModels ?? 3;
   const failures: { model: string; kind: GeminiErrorKind; message: string }[] = [];
   const tried = new Set<string>();
+  let nonNotFoundAttempts = 0;
 
   const tryCandidate = async (model: string): Promise<{ ok: true; value: T } | { ok: false }> => {
     tried.add(model);
     try {
-      const value = await withRetry(() => runner(model));
+      const value = await withRetry(
+        () => withTimeout(runner(model), perCallTimeoutMs, `Gemini ${model}`),
+        1
+      );
       return { ok: true, value };
     } catch (err) {
       const { kind, message } = classifyGeminiError(err);
@@ -222,6 +254,8 @@ async function callWithModelFallback<T>(
       }
       if (kind === "not_found") {
         markModelUnavailable(ai, model);
+      } else {
+        nonNotFoundAttempts++;
       }
       failures.push({ model, kind, message });
       return { ok: false };
@@ -232,17 +266,20 @@ async function callWithModelFallback<T>(
     if (isModelMarkedUnavailable(ai, model)) continue;
     const res = await tryCandidate(model);
     if (res.ok) return res.value;
+    if (nonNotFoundAttempts >= maxModels) break;
   }
 
-  // Safety net: tự dò danh sách model Flash đang bật thực tế trên chính API key này
-  const discovered = await discoverLiveFlashModels(ai);
-  let dynamicTried = 0;
-  for (const model of discovered) {
-    if (tried.has(model) || isModelMarkedUnavailable(ai, model)) continue;
-    dynamicTried++;
-    const res = await tryCandidate(model);
-    if (res.ok) return res.value;
-    if (dynamicTried >= 4) break;
+  // Safety net: tự dò danh sách model Flash đang bật thực tế trên chính API key này (chỉ khi chưa chạm giới hạn thử)
+  if (nonNotFoundAttempts < maxModels) {
+    const discovered = await discoverLiveFlashModels(ai);
+    let dynamicTried = 0;
+    for (const model of discovered) {
+      if (tried.has(model) || isModelMarkedUnavailable(ai, model)) continue;
+      dynamicTried++;
+      const res = await tryCandidate(model);
+      if (res.ok) return res.value;
+      if (dynamicTried >= 2 || nonNotFoundAttempts >= maxModels) break;
+    }
   }
 
   // Nếu trước đó toàn bộ static model bị đánh dấu unavailable nhưng dynamic cũng không tìm ra -> thử lại PRIMARY_MODEL 1 lần
@@ -253,6 +290,12 @@ async function callWithModelFallback<T>(
   }
 
   const triedList = failures.map((f) => f.model).join(", ") || PRIMARY_MODEL;
+  const timeoutFailure = failures.find((f) => f.kind === "timeout");
+  if (timeoutFailure) {
+    throw new Error(
+      `Gemini phản hồi quá chậm/treo kết nối (${triedList}). Đã tự ngắt để tránh đứng tool.`
+    );
+  }
   const quotaFailure = failures.find((f) => f.kind === "quota");
   if (quotaFailure) {
     throw new Error(
@@ -1132,16 +1175,19 @@ ${
         }
         parts.push(prompt);
 
-        const res = await callWithModelFallback(ai, (model) =>
-          ai.models.generateContent({
-            model,
-            contents: parts,
-            config: {
-              temperature: 0.1,
-              responseMimeType: "application/json",
-              responseSchema,
-            },
-          })
+        const res = await callWithModelFallback(
+          ai,
+          (model) =>
+            ai.models.generateContent({
+              model,
+              contents: parts,
+              config: {
+                temperature: 0.1,
+                responseMimeType: "application/json",
+                responseSchema,
+              },
+            }),
+          { timeoutMs: 32_000, maxModels: 2 }
         );
 
         const data = JSON.parse((res.text ?? "").trim()) as {
@@ -1172,21 +1218,24 @@ ${
 
 Không tải được file âm thanh của clip này, nhưng có ảnh bìa khung hình TikTok đính kèm. Hãy ĐỌC KỸ toàn bộ chữ tiêu đề / Part 1 / Part 2 / phụ đề in trên khung hình để nhận diện xem đây có phải clip reup/cắt part từ video YouTube gốc hay không!`;
 
-    const res = await callWithModelFallback(ai, (model) =>
-      ai.models.generateContent({
-        model,
-        contents: [
-          {
-            inlineData: coverInline!,
+    const res = await callWithModelFallback(
+      ai,
+      (model) =>
+        ai.models.generateContent({
+          model,
+          contents: [
+            {
+              inlineData: coverInline!,
+            },
+            prompt,
+          ],
+          config: {
+            temperature: 0.1,
+            responseMimeType: "application/json",
+            responseSchema,
           },
-          prompt,
-        ],
-        config: {
-          temperature: 0.1,
-          responseMimeType: "application/json",
-          responseSchema,
-        },
-      })
+        }),
+      { timeoutMs: 18_000, maxModels: 2 }
     );
 
     const data = JSON.parse((res.text ?? "").trim()) as {
@@ -1231,12 +1280,44 @@ export async function deepVerifyTopTikTokMatches(
   youtube: YouTubeMetadata,
   summaryVi: string,
   matches: VerifiedTikTokMatch[],
-  topN = 5
+  topN = 5,
+  onProgress?: (msg: string) => void
 ): Promise<{
   matches: VerifiedTikTokMatch[];
   overallStatus: OverallStatus;
   statusReason: string;
 }> {
+  const step4Deadline = Date.now() + 55_000;
+  const runClipWithBudget = async (
+    item: VerifiedTikTokMatch,
+    fastOnly: boolean,
+    maxClipMs: number
+  ): Promise<DeepVerifyResult> => {
+    const remaining = step4Deadline - Date.now();
+    if (remaining <= 1500) {
+      return {
+        verdict: "FAILED",
+        method: "failed",
+        score: item.matchScore,
+        explanation: "Hết thời gian chờ Bước 4/4 — tự bỏ qua clip chậm để tránh treo tool.",
+      };
+    }
+    const budget = Math.min(maxClipMs, remaining);
+    try {
+      return await withTimeout(
+        deepVerifySingleMatch(ai, youtube, summaryVi, item, { fastOnly }),
+        budget,
+        `Soi clip ${item.authorHandle || item.url.slice(-12)}`
+      );
+    } catch {
+      return {
+        verdict: "FAILED",
+        method: "failed",
+        score: item.matchScore,
+        explanation: `Quá thời gian soi clip (${Math.round(budget / 1000)}s) — tự bỏ qua để tránh đứng.`,
+      };
+    }
+  };
   if (matches.length === 0) {
     const hasOfficialInDesc = Boolean(youtube.officialTikTokHandle || youtube.officialTikTokUrl);
     return {
@@ -1301,11 +1382,16 @@ export async function deepVerifyTopTikTokMatches(
   });
 
   if (stage1Indices.length > 0) {
+    let stage1Done = 0;
     await Promise.all(
       stage1Indices.map(async (idx) => {
         const item = updated[idx];
-        const dv = await deepVerifySingleMatch(ai, youtube, summaryVi, item, { fastOnly: true });
+        const dv = await runClipWithBudget(item, true, 22_000);
         applyVerdict(item, dv);
+        stage1Done++;
+        onProgress?.(
+          `Bước 4/4: Đã soi OCR ảnh bìa ${stage1Done}/${stage1Indices.length} clip nghi ngờ...`
+        );
       })
     );
   }
@@ -1315,10 +1401,8 @@ export async function deepVerifyTopTikTokMatches(
     (idx) => updated[idx].deepVerify?.verdict === "EXACT_REUP"
   );
 
-  if (!foundExactInStage1) {
+  if (!foundExactInStage1 && Date.now() < step4Deadline - 3000) {
     // VÒNG 2: Tải phụ đề / audio nhẹ (hoặc nén MP3 + ảnh bìa) cho các clip chưa soi được ở Vòng 1.
-    // Khi chạy qua Serper (stage1Indices rỗng -> không có ảnh bìa sẵn), soi đủ cả Top N (tối đa 5 clip, chạy song song 3 luồng)
-    // thay vì cắt ngang ở 2 clip khiến clip #3-#5 bị gắn nhãn lỗi!
     const stage2Candidates = targetIndices.filter((idx) => {
       const item = updated[idx];
       const v = item.deepVerify?.verdict;
@@ -1333,17 +1417,24 @@ export async function deepVerifyTopTikTokMatches(
     const stage2Indices = stage2Candidates.slice(0, stage2Limit);
 
     if (stage2Indices.length > 0) {
+      onProgress?.(
+        `Bước 4/4: Đang tải & nghe audio ${stage2Indices.length} clip chưa rõ ở Vòng 1...`
+      );
       const CONCURRENCY = 3;
       let cursor = 0;
+      let stage2Done = 0;
       const workers = Array.from({ length: Math.min(CONCURRENCY, stage2Indices.length) }, async () => {
-        while (cursor < stage2Indices.length) {
+        while (cursor < stage2Indices.length && Date.now() < step4Deadline - 2000) {
           const idx = stage2Indices[cursor++];
           const item = updated[idx];
-          const dv = await deepVerifySingleMatch(ai, youtube, summaryVi, item, { fastOnly: false });
-          // Chỉ ghi đè nếu chưa có kết quả Vòng 1 hợp lệ hoặc Vòng 2 có kết quả cụ thể hơn
+          const dv = await runClipWithBudget(item, false, 34_000);
           if (dv.verdict !== "FAILED" || !item.deepVerify || item.deepVerify.verdict === "FAILED") {
             applyVerdict(item, dv);
           }
+          stage2Done++;
+          onProgress?.(
+            `Bước 4/4: Đã đối chiếu sâu audio ${stage2Done}/${stage2Indices.length} clip...`
+          );
         }
       });
       await Promise.all(workers);

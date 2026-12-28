@@ -1,9 +1,19 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { promisify } from "node:util";
 
-const execFileAsync = promisify(execFile);
+function killProcessTree(pid?: number): void {
+  if (!pid) return;
+  try {
+    if (process.platform === "win32") {
+      execFile("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, () => {});
+    } else {
+      process.kill(pid, "SIGKILL");
+    }
+  } catch {
+    // ignore
+  }
+}
 
 export type ExtractedTikTokContent =
   | {
@@ -75,36 +85,79 @@ export async function extractTikTokContent(url: string): Promise<ExtractedTikTok
   const scriptPath = path.join(process.cwd(), "scripts", "extract_tiktok.py");
   const pythonBin = resolvePythonExecutable();
 
-  try {
-    const { stdout } = await execFileAsync(pythonBin, [scriptPath, url], {
-      timeout: 35_000,
-      maxBuffer: 2 * 1024 * 1024,
+  return new Promise<ExtractedTikTokContent>((resolve) => {
+    let settled = false;
+    let stdout = "";
+    let stderr = "";
+    const finish = (res: ExtractedTikTokContent) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(res);
+    };
+
+    const child = spawn(pythonBin, [scriptPath, url], {
+      windowsHide: true,
       env: {
         ...process.env,
         PYTHONIOENCODING: "utf-8",
       },
     });
 
-    const lines = stdout
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter(Boolean);
-    const jsonLine = [...lines].reverse().find((l) => l.startsWith("{"));
-    if (!jsonLine) {
-      return {
+    const timer = setTimeout(() => {
+      killProcessTree(child.pid);
+      finish({
         method: "failed",
-        error: "Không nhận được phản hồi JSON từ script TikTok.",
-      };
-    }
-    const parsed = JSON.parse(jsonLine) as ExtractedTikTokContent;
-    return parsed;
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return {
-      method: "failed",
-      error: `Không thể trích xuất nội dung TikTok: ${msg.slice(0, 140)}`,
-    };
-  }
+        error: "Quá thời gian tải nội dung clip TikTok (25s) — tự bỏ qua để tránh treo.",
+      });
+    }, 25_000);
+
+    child.stdout?.on("data", (chunk: Buffer | string) => {
+      if (stdout.length < 2 * 1024 * 1024) {
+        stdout += chunk.toString();
+      }
+    });
+    child.stderr?.on("data", (chunk: Buffer | string) => {
+      if (stderr.length < 256 * 1024) {
+        stderr += chunk.toString();
+      }
+    });
+
+    child.on("error", (err) => {
+      finish({
+        method: "failed",
+        error: `Không thể chạy script TikTok: ${err.message.slice(0, 140)}`,
+      });
+    });
+
+    child.on("close", () => {
+      if (settled) return;
+      try {
+        const lines = stdout
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean);
+        const jsonLine = [...lines].reverse().find((l) => l.startsWith("{"));
+        if (!jsonLine) {
+          finish({
+            method: "failed",
+            error: stderr.trim()
+              ? `Lỗi script TikTok: ${stderr.trim().slice(0, 140)}`
+              : "Không nhận được phản hồi JSON từ script TikTok.",
+          });
+          return;
+        }
+        const parsed = JSON.parse(jsonLine) as ExtractedTikTokContent;
+        finish(parsed);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        finish({
+          method: "failed",
+          error: `Lỗi đọc phản hồi TikTok: ${msg.slice(0, 140)}`,
+        });
+      }
+    });
+  });
 }
 
 export function cleanupTikTokTempDir(tempDir?: string): void {

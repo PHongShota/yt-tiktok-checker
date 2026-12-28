@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertCircle, CheckCircle2, Loader2, Sparkles } from "lucide-react";
 import { Header } from "@/components/Header";
 import { HistoryPanel } from "@/components/HistoryPanel";
@@ -35,6 +35,7 @@ export default function HomePage() {
   const [queue, setQueue] = useState<QueueItemState[]>([]);
   const [results, setResults] = useState<CheckResult[]>([]);
   const [globalError, setGlobalError] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
   const loadSettings = useCallback(async () => {
     try {
@@ -70,7 +71,23 @@ export default function HomePage() {
     void loadStats();
   }, [loadSettings, loadStats]);
 
+  function handleCancelCheck() {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setIsRunning(false);
+    setQueue((prev) =>
+      prev.map((q) =>
+        q.status === "running" || q.status === "pending"
+          ? { ...q, status: "error", message: "Đã dừng theo yêu cầu." }
+          : q
+      )
+    );
+  }
+
   async function handleStartCheck(rawInput: string, forceRecheck: boolean) {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
     setGlobalError(null);
     setActiveTab("scanner");
     setIsRunning(true);
@@ -81,6 +98,7 @@ export default function HomePage() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ rawInput, forceRecheck }),
+        signal: controller.signal,
       });
 
       if (!res.ok) {
@@ -163,8 +181,13 @@ export default function HomePage() {
         }
       }
     } catch (err) {
-      setGlobalError(err instanceof Error ? err.message : "Đã xảy ra lỗi khi quét.");
+      if (err instanceof Error && err.name === "AbortError") {
+        // User manually stopped scan
+      } else {
+        setGlobalError(err instanceof Error ? err.message : "Đã xảy ra lỗi khi quét.");
+      }
     } finally {
+      if (abortRef.current === controller) abortRef.current = null;
       setIsRunning(false);
     }
   }
@@ -242,7 +265,15 @@ export default function HomePage() {
                   <span className="font-semibold text-zinc-200">
                     Tiến độ xử lý ({queue.filter((q) => q.status === "done").length}/{queue.length})
                   </span>
-                  {!isRunning && (
+                  {isRunning ? (
+                    <button
+                      type="button"
+                      onClick={handleCancelCheck}
+                      className="rounded-md border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 font-medium text-rose-300 hover:bg-rose-500/25"
+                    >
+                      Dừng quét
+                    </button>
+                  ) : (
                     <button
                       type="button"
                       onClick={() => setQueue([])}

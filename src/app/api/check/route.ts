@@ -73,9 +73,22 @@ export async function POST(req: Request) {
 
   const stream = new ReadableStream({
     async start(controller) {
-      const send = (event: StreamEvent) => {
-        controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+      let streamClosed = false;
+      const safeEnqueue = (chunk: string) => {
+        if (streamClosed) return;
+        try {
+          controller.enqueue(encoder.encode(chunk));
+        } catch {
+          streamClosed = true;
+        }
       };
+      const send = (event: StreamEvent) => {
+        safeEnqueue(`data: ${JSON.stringify(event)}\n\n`);
+      };
+      // SSE keep-alive heartbeat every 8s so browser/proxy never drops or stalls idle connections!
+      const heartbeat = setInterval(() => {
+        safeEnqueue(`: ping ${Date.now()}\n\n`);
+      }, 8_000);
 
       send({
         type: "batch_start",
@@ -344,7 +357,16 @@ export async function POST(req: Request) {
               youtube,
               analysis.summaryVi,
               verified.matches,
-              5
+              5,
+              (msg) => {
+                send({
+                  type: "item_progress",
+                  index: i,
+                  videoId,
+                  step: "deep_verify",
+                  message: msg,
+                });
+              }
             );
           }
 
@@ -416,7 +438,15 @@ export async function POST(req: Request) {
         failed,
       });
 
-      controller.close();
+      clearInterval(heartbeat);
+      if (!streamClosed) {
+        streamClosed = true;
+        try {
+          controller.close();
+        } catch {
+          // ignore
+        }
+      }
     },
   });
 
