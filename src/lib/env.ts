@@ -199,7 +199,11 @@ export function saveSettingsToEnvLocal(input: AppSettingsInput): AppSettingsPubl
   const next: Record<string, string> = { ...existing };
 
   if (typeof input.geminiApiKey === "string" && input.geminiApiKey.trim().length > 0) {
-    next.GEMINI_API_KEY = input.geminiApiKey.trim();
+    const trimmedGem = input.geminiApiKey.trim();
+    if (/^apify_/i.test(trimmedGem)) {
+      throw new Error("Bạn đang dán nhầm Apify Token (apify_...) vào ô Gemini API Key! Hãy dán đúng Gemini API Key.");
+    }
+    next.GEMINI_API_KEY = trimmedGem;
   }
 
   if (input.clearApifyToken) {
